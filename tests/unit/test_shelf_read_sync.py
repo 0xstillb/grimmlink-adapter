@@ -289,12 +289,13 @@ async def test_same_id_regular_and_magic_shelves_remain_distinct() -> None:
 
 
 @pytest.mark.asyncio
-async def test_regular_series_uses_official_metadata_fields() -> None:
+async def test_regular_shelf_preserves_series_index_and_language_for_pdf() -> None:
     client = AsyncMock()
     client.get_shelf_books.return_value = [{
         "id": 1,
         "title": "Book 1",
-        "metadata": {"authors": ["Ada Author"], "seriesName": "Series", "seriesNumber": 2},
+        "primaryFile": {"id": 20, "fileName": "Book 1.pdf", "bookType": "PDF"},
+        "metadata": {"authors": ["Ada Author"], "seriesName": "Series", "seriesNumber": 2.5, "language": "th"},
     }]
 
     books = await ShelfService(client).list_shelf_books(
@@ -302,7 +303,9 @@ async def test_regular_series_uses_official_metadata_fields() -> None:
     )
 
     assert books[0].seriesName == "Series"
-    assert books[0].seriesNumber == 2
+    assert books[0].seriesNumber == 2.5
+    assert books[0].language == "th"
+    assert books[0].fileFormat == "PDF"
 
 
 @pytest.mark.asyncio

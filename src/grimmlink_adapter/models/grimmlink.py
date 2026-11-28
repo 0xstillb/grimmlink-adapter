@@ -54,6 +54,7 @@ class GrimmlinkBookSummary(BaseModel):
     bookHash: str | None = None
     seriesName: str | None = None
     seriesNumber: float | None = None
+    language: str | None = None
 
 
 class GrimmlinkShelfSummary(BaseModel):

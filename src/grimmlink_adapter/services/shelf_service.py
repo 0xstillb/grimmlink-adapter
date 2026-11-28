@@ -106,6 +106,7 @@ def _normalize_book(value: dict[str, Any], shelf_type: str) -> GrimmlinkBookSumm
         ) or None
     else:
         author = None
+    language = metadata.get("language")
     series_name = metadata.get("seriesName")
     series_number: float | None = None
     raw_number = metadata.get("seriesNumber")
@@ -130,6 +131,7 @@ def _normalize_book(value: dict[str, Any], shelf_type: str) -> GrimmlinkBookSumm
         bookHash=None,
         seriesName=series_name,
         seriesNumber=series_number,
+        language=language.strip() or None if isinstance(language, str) else None,
     )
 
 
