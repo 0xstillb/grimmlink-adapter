@@ -37,7 +37,7 @@ from grimmlink_adapter.services.metadata_planner import (
     read_source,
     source_candidates,
 )
-from grimmlink_adapter.services.opf_ingestion import OPFIngestionService
+from grimmlink_adapter.services.opf_ingestion import OPFIdentityError, OPFIngestionService
 from grimmlink_adapter.state.linked_accounts import (
     LinkedAccount,
     LinkedAccountStore,
@@ -64,6 +64,26 @@ def _upstream_retry_delay(attempts: int) -> int:
 
 class MetadataBlocked(Exception):
     """Safe operator-visible reason code, without exception bodies or tokens."""
+
+
+def metadata_failure_reason(exc: Exception) -> str:
+    """Classify expected import failures without storing paths or exception bodies."""
+    if isinstance(exc, MetadataBlocked):
+        return str(exc)
+    if isinstance(exc, FileNotFoundError):
+        return "book_file_not_found"
+    if isinstance(exc, PermissionError):
+        return "book_file_access_denied"
+    if isinstance(exc, OPFIdentityError):
+        message = str(exc)
+        if message == "Read-only exact hash lookup is unavailable":
+            return "identity_lookup_unavailable"
+        if message == "Cannot resolve OPF target: no exact hash match":
+            return "book_hash_not_found"
+        if message == "Cannot resolve OPF target: ambiguous":
+            return "book_hash_ambiguous"
+        return "book_identity_unverified"
+    return type(exc).__name__
 
 
 def server_key() -> str:
@@ -180,6 +200,7 @@ def inspect_sources(
     if roots is None:
         roots = check_storage(policy)
     found: list[dict[str, Any]] = []
+    invalid_source = False
     for file in [book.get("primaryFile"), *(book.get("alternativeFormats") or [])]:
         if not isinstance(file, dict) or file.get("folderBased"):
             continue
@@ -206,6 +227,7 @@ def inspect_sources(
                 except (OPFError, InvalidMetadataSidecarError):
                     # A malformed preferred source should not block the
                     # configured fallback format.
+                    invalid_source = True
                     continue
                 if parsed is None:
                     continue
@@ -223,6 +245,8 @@ def inspect_sources(
             if len(found) > count:
                 break
     if not found:
+        if invalid_source:
+            return {"state": "needs_review", "reason": "metadata_source_invalid"}
         return {"state": "no_source"}
     first = found[0]
     if any(item["source"] != first["source"] for item in found[1:]):
@@ -471,6 +495,8 @@ class MetadataAutomation:
         # Older workers stored the complete ID list in progress. Rebuild it once in the new table.
         resume = prior.get("phase") == "processing" and "_bookIds" not in prior
         result: dict[str, Any] = prior if resume else {"checked": 0, "counts": {}, "phase": "discovery"}
+        result.setdefault("historyComplete", not resume)
+        result.pop("currentBook", None)
         result.pop("retryAt", None)
         result.pop("reason", None)
         await self.progress(run["id"], result)
@@ -490,16 +516,29 @@ class MetadataAutomation:
                 library = await client.get_library(run["library_id"], bearer)
                 if not resume:
                     await Store.execute("DELETE FROM metadata_run_books WHERE run_id=?", (run["id"],))
+                    await Store.execute("DELETE FROM metadata_run_results WHERE run_id=?", (run["id"],))
+                    result["historyComplete"] = True
+                    targets = await Store.retry_targets(run["id"])
+                    remaining = dict(targets)
                     known: set[Path] = set()
                     total = 0
                     async for page in client.iter_library_book_pages(run["library_id"], bearer):
                         if await self.cancelled(run["id"]):
                             await self.progress(run["id"], result, "cancelled")
                             return
-                        remember_book_paths(known, page, library, policy, roots)
+                        if targets:
+                            page = [book for book in page if book["id"] in targets]
+                            for book in page:
+                                remaining.pop(book["id"], None)
+                        else:
+                            remember_book_paths(known, page, library, policy, roots)
                         await Store.add_book_page(run["id"], total, page)
                         total += len(page)
-                    result["waitingForLibrary"] = await asyncio.to_thread(pending_sources, known, roots, policy)
+                    if remaining:
+                        missing = [{"id": book_id, "title": title, "_retry_missing": True} for book_id, title in remaining.items()]
+                        await Store.add_book_page(run["id"], total, missing)
+                        total += len(missing)
+                    result["waitingForLibrary"] = [] if targets else await asyncio.to_thread(pending_sources, known, roots, policy)
                     del known
                     result.update(total=total, phase="processing", position=0)
                     await self.progress(run["id"], result)
@@ -513,7 +552,11 @@ class MetadataAutomation:
                     if time.monotonic() - verified_at >= 30:
                         bearer = await self.bearer(run["owner_id"])
                         verified_at = time.monotonic()
+                    result["currentBook"] = {"bookId": book["id"], "title": book.get("title"), "number": result["position"] + 1}
+                    await self.progress(run["id"], result)
                     try:
+                        if book.get("_retry_missing"):
+                            raise MetadataBlocked("book_not_in_library")
                         async with metadata_execution_lock:
                             state = await self.process(client, bearer, row, policy, library, book, run["mode"], run["id"], roots=roots)
                     except (OfficialAuthError, OfficialPermissionError):
@@ -529,15 +572,17 @@ class MetadataAutomation:
                             await asyncio.to_thread(check_storage, policy)
                         state = "blocked" if isinstance(exc, MetadataBlocked) else "failed"
                         item = await Store.item(server_key(), row["library_id"], book["id"])
-                        item["result"] = {"state": state, "reason": str(exc) if isinstance(exc, MetadataBlocked) else type(exc).__name__, "title": book.get("title"), "book_id": book["id"]}
+                        item["result"] = {"state": state, "reason": metadata_failure_reason(exc), "title": book.get("title"), "book_id": book["id"]}
                         await Store.save_item(server_key(), row["library_id"], book["id"], item.get("file_id", 0), item)
                     result["checked"] += 1
                     result["position"] += 1
                     result["counts"][state] = result["counts"].get(state, 0) + 1
                     if state == "no_source" and len(result.setdefault("missingMetadata", [])) < 5:
                         result["missingMetadata"].append({"bookId": book["id"], "title": book.get("title")})
-                    if run["requested_by"] != "auto":
-                        await self.progress(run["id"], result)
+                    item = await Store.item(server_key(), row["library_id"], book["id"])
+                    snapshot = {"state": state, "title": book.get("title"), "reason": item["result"].get("reason")}
+                    result.pop("currentBook", None)
+                    await Store.record_run_book(run["id"], book["id"], snapshot, result)
                     if run["requested_by"] == "auto" and self.wake.is_set() and result["position"] < result["total"]:
                         manual = await Store.query(
                             "SELECT id FROM metadata_runs WHERE server=? AND state='queued' AND requested_by='manual' AND available_at<=? LIMIT 1",

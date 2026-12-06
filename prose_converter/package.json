@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node worker.test.mjs"
+    "test": "node worker.test.mjs && node metadata_ui.test.mjs"
   },
   "dependencies": {
     "@prose-reader/koreader": "40.0.0",

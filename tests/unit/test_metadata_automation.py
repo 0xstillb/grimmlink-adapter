@@ -502,6 +502,25 @@ def test_source_preference_uses_one_opf_then_json_fallback(tmp_path):
     assert fallback["source"]["title"] == "JSON title"
 
 
+def test_invalid_metadata_is_reported_instead_of_missing(tmp_path: Path):
+    (tmp_path / "Book.pdf").write_bytes(b"pdf")
+    (tmp_path / "Book.opf").write_text("not valid xml", encoding="utf-8")
+    policy = LibraryPolicy(mappings=[{"libraryPathId": 1, "rootIndex": 0, "localSubpath": ".", "marker": ".nas"}])
+    book = {"id": 7, "libraryPath": {"id": 1}, "primaryFile": {"id": 8, "filePath": "/books/Book.pdf", "fileName": "Book.pdf"}}
+    library = {"paths": [{"id": 1, "path": "/books"}]}
+
+    assert inspect_sources(book, library, policy, roots={0: tmp_path}) == {
+        "state": "needs_review", "reason": "metadata_source_invalid",
+    }
+
+
+def test_missing_book_error_is_classified_without_leaking_path():
+    from grimmlink_adapter.services.metadata_automation import metadata_failure_reason
+
+    error = FileNotFoundError("/private/nas/secret-title.epub")
+    assert metadata_failure_reason(error) == "book_file_not_found"
+
+
 @pytest.mark.asyncio
 async def test_partial_readback_keeps_unverified_intent(configured_book):
     worker, client, row, policy, library, book, root = configured_book
@@ -672,5 +691,140 @@ async def test_activity_summary_and_compact_defer_large_diffs(configured_book, t
         assert compact.json()["items"][0]["result"]["state"] == "needs_review"
         detail = await test_client.get(base + "/libraries/9/books/12/activity")
         assert detail.status_code == 200 and detail.json()["result"] == result
+    finally:
+        overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_compact_activity_prioritizes_problem_books(configured_book, test_client, monkeypatch: pytest.MonkeyPatch):
+    from grimmlink_adapter.api.automation import operator
+
+    _, _, _, _, library, _, _ = configured_book
+    monkeypatch.setattr(OfficialGrimmoryClient, "get_library", AsyncMock(return_value=library))
+    overrides = test_client._transport.app.dependency_overrides
+    overrides[operator] = lambda: 1
+    overrides[require_v2_credentials] = lambda: ClientCredentials(bearer_token="token")
+    await Store.save_item(server_key(), 9, 20, 21, {"result": {"state": "failed", "reason": "book_file_not_found", "title": "Missing"}})
+    await Store.save_item(server_key(), 9, 22, 23, {"result": {"state": "in_sync", "title": "OK"}})
+    await Store.execute("UPDATE metadata_items SET updated_at=? WHERE server=? AND library_id=? AND book_id=?", (1, server_key(), 9, 20))
+    try:
+        response = await test_client.get("/api/grimmlink/v2/local/automation/activity?library_id=9&compact=true")
+        assert response.status_code == 200
+        assert response.json()["items"][0]["book_id"] == 20
+    finally:
+        overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_run_history_is_independent_of_latest_book_state(metadata_db):
+    run_id = await Store.enqueue(server_key(), 9, 1, "check", "manual")
+    await Store.record_run_book(run_id, 12, {"state": "failed", "title": "Old title", "reason": "book_file_not_found"}, {"checked": 1})
+    await Store.save_item(server_key(), 9, 12, 13, {"result": {"state": "in_sync", "title": "New title"}})
+    history = await Store.run_results(run_id)
+    assert history == [{"book_id": 12, "result": {"state": "failed", "title": "Old title", "reason": "book_file_not_found"}}]
+
+
+@pytest.mark.asyncio
+async def test_run_history_retention_keeps_recent_results_and_old_summaries(metadata_db):
+    run_ids = []
+    for _index in range(21):
+        run_id = await Store.enqueue(server_key(), 9, 1, "check", "manual")
+        run_ids.append(run_id)
+        await Store.record_run_book(run_id, 12, {"state": "failed"}, {"checked": 1, "historyComplete": True})
+        await Store.execute("UPDATE metadata_runs SET state='completed' WHERE id=?", (run_id,))
+    assert await Store.run_results(run_ids[0]) == []
+    assert await Store.run_results(run_ids[-1])
+    old = (await Store.query("SELECT result FROM metadata_runs WHERE id=?", (run_ids[0],)))[0]
+    assert json.loads(old["result"])["historyExpired"] is True
+
+
+@pytest.mark.asyncio
+async def test_retry_run_targets_only_problem_books_and_preserves_source(metadata_db):
+    run_id = await Store.enqueue(server_key(), 9, 1, "check", "manual")
+    for book_id, state in ((12, "failed"), (13, "needs_review"), (14, "in_sync")):
+        await Store.record_run_book(run_id, book_id, {"state": state, "title": str(book_id)}, {"checked": book_id})
+    await Store.execute("UPDATE metadata_runs SET state='completed' WHERE id=?", (run_id,))
+    retry_id = await Store.enqueue_retry(server_key(), 9, 1, run_id)
+    targets = await Store.retry_targets(retry_id)
+    assert set(targets) == {12, 13}
+    assert len(await Store.run_results(run_id)) == 3
+
+
+@pytest.mark.asyncio
+async def test_worker_reports_current_book_and_records_its_result(configured_book, monkeypatch: pytest.MonkeyPatch):
+    import grimmlink_adapter.services.metadata_automation as module
+
+    worker, client, _, _, library, book, _ = configured_book
+    worker.bearer = AsyncMock(return_value="token")
+    client.__aenter__.return_value = client
+    client.get_library.return_value = library
+    async def pages(*_):
+        yield [book]
+    client.iter_library_book_pages.side_effect = pages
+    async def process(*args, **kwargs):
+        row = (await Store.query("SELECT result FROM metadata_runs WHERE id=?", (args[7],)))[0]
+        assert json.loads(row["result"])["currentBook"]["bookId"] == book["id"]
+        return "in_sync"
+    worker.process = AsyncMock(side_effect=process)
+    monkeypatch.setattr(module, "OfficialGrimmoryClient", lambda: client)
+    run_id = await Store.enqueue(server_key(), 9, 1, "check", "manual")
+    await worker.run((await Store.query("SELECT * FROM metadata_runs WHERE id=?", (run_id,)))[0])
+    run = (await Store.query("SELECT state,result FROM metadata_runs WHERE id=?", (run_id,)))[0]
+    assert run["state"] == "completed"
+    assert "currentBook" not in json.loads(run["result"])
+    assert (await Store.run_results(run_id))[0]["result"]["state"] == "in_sync"
+
+
+@pytest.mark.asyncio
+async def test_retry_worker_processes_only_selected_books_and_reports_removed(configured_book, monkeypatch: pytest.MonkeyPatch):
+    import grimmlink_adapter.services.metadata_automation as module
+
+    worker, client, _, _, library, book, _ = configured_book
+    worker.bearer = AsyncMock(return_value="token")
+    worker.process = AsyncMock(return_value="in_sync")
+    client.__aenter__.return_value = client
+    client.get_library.return_value = library
+    async def pages(*_):
+        yield [book, {"id": 99, "libraryId": 9, "title": "Unrelated"}]
+    client.iter_library_book_pages.side_effect = pages
+    monkeypatch.setattr(module, "OfficialGrimmoryClient", lambda: client)
+    source = await Store.enqueue(server_key(), 9, 1, "check", "manual")
+    await Store.record_run_book(source, 12, {"state": "failed", "title": "Present"}, {"checked": 1})
+    await Store.record_run_book(source, 13, {"state": "failed", "title": "Removed"}, {"checked": 2})
+    await Store.execute("UPDATE metadata_runs SET state='completed' WHERE id=?", (source,))
+    retry_id = await Store.enqueue_retry(server_key(), 9, 1, source)
+    await worker.run((await Store.query("SELECT * FROM metadata_runs WHERE id=?", (retry_id,)))[0])
+    worker.process.assert_awaited_once()
+    assert worker.process.await_args.args[5]["id"] == 12
+    results = {item["book_id"]: item["result"] for item in await Store.run_results(retry_id)}
+    assert results[12]["state"] == "in_sync"
+    assert results[13]["reason"] == "book_not_in_library"
+    assert 99 not in results
+
+
+@pytest.mark.asyncio
+async def test_run_results_and_retry_enforce_owner_and_terminal_history(configured_book, test_client, monkeypatch: pytest.MonkeyPatch):
+    import grimmlink_adapter.api.automation as api
+
+    _, _, _, _, library, _, _ = configured_book
+    monkeypatch.setattr(OfficialGrimmoryClient, "get_library", AsyncMock(return_value=library))
+    monkeypatch.setattr(settings, "METADATA_WORKER_ENABLED", True)
+    monkeypatch.setattr(api.metadata_automation, "bearer", AsyncMock(return_value="token"))
+    overrides = test_client._transport.app.dependency_overrides
+    overrides[api.operator] = lambda: 1
+    overrides[require_v2_credentials] = lambda: ClientCredentials(bearer_token="token")
+    source = await Store.enqueue(server_key(), 9, 1, "check", "manual")
+    await Store.record_run_book(source, 12, {"state": "failed", "title": "Lost", "reason": "book_file_not_found"}, {"checked": 1, "historyComplete": True})
+    base = f"/api/grimmlink/v2/local/automation/runs/{source}"
+    try:
+        assert (await test_client.post(base + "/retry")).status_code == 409
+        await Store.execute("UPDATE metadata_runs SET state='completed' WHERE id=?", (source,))
+        assert (await test_client.get(base + "/results")).json()["items"][0]["book_id"] == 12
+        retry = await test_client.post(base + "/retry")
+        assert retry.status_code == 202
+        assert set(await Store.retry_targets(retry.json()["runId"])) == {12}
+        overrides[api.operator] = lambda: 2
+        assert (await test_client.get(base + "/results")).status_code == 404
+        assert (await test_client.post(base + "/retry")).status_code == 404
     finally:
         overrides.clear()

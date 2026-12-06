@@ -190,7 +190,9 @@ async def activity(
                            'state', json_extract(result,'$.state'),
                            'reason', json_extract(result,'$.reason'),
                            'cover', json_extract(result,'$.cover')) AS result
-               FROM metadata_items WHERE server=? AND library_id=? ORDER BY updated_at DESC LIMIT 200""",
+               FROM metadata_items WHERE server=? AND library_id=?
+               ORDER BY CASE WHEN json_extract(result,'$.state') IN ('failed','blocked','needs_review','partial')
+                             THEN 0 ELSE 1 END, updated_at DESC LIMIT 200""",
             (server_key(), library_id),
         )
         events = await Store.query(
@@ -224,6 +226,55 @@ async def book_activity(
     if not rows:
         raise HTTPException(404, "Book activity not found")
     return {"result": json.loads(rows[0]["result"])}
+
+
+async def authorized_run(run_id: str, owner_id: int, creds: ClientCredentials) -> dict[str, Any]:
+    rows = await Store.query("SELECT * FROM metadata_runs WHERE id=? AND server=? AND owner_id=?", (run_id, server_key(), owner_id))
+    if not rows:
+        raise HTTPException(404, "Run not found")
+    run = rows[0]
+    await owned(run["library_id"], owner_id)
+    async with OfficialGrimmoryClient() as client:
+        await client.get_library(run["library_id"], creds.bearer_token or "")
+    return run
+
+
+@router.get("/runs/{run_id}/results")
+async def run_results(
+    run_id: str, response: Response, offset: int = Query(default=0, ge=0),
+    owner_id: int = Depends(operator), creds: ClientCredentials = Depends(require_v2_credentials),
+) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    run = await authorized_run(run_id, owner_id, creds)
+    where = "run_id=? AND json_extract(result,'$.state') IN ('failed','blocked','needs_review','partial')"
+    count = (await Store.query(f"SELECT COUNT(*) AS total FROM metadata_run_results WHERE {where}", (run_id,)))[0]["total"]
+    items = await Store.query(f"SELECT book_id,result FROM metadata_run_results WHERE {where} ORDER BY book_id LIMIT 100 OFFSET ?", (run_id, offset))
+    for item in items:
+        item["result"] = json.loads(item["result"])
+    progress = json.loads(run["result"])
+    return {"items": items, "total": count, "historyComplete": progress.get("historyComplete", False)}
+
+
+@router.post("/runs/{run_id}/retry", status_code=202)
+async def retry_problem_books(
+    run_id: str, owner_id: int = Depends(operator), creds: ClientCredentials = Depends(require_v2_credentials),
+) -> dict[str, str]:
+    if not settings.METADATA_WORKER_ENABLED:
+        raise HTTPException(409, "Metadata worker is disabled")
+    run = await authorized_run(run_id, owner_id, creds)
+    if run["state"] in ("running", "queued"):
+        raise HTTPException(409, "Wait for this run to finish")
+    if not json.loads(run["result"]).get("historyComplete"):
+        raise HTTPException(409, "Run history is incomplete")
+    try:
+        await metadata_automation.bearer(owner_id)
+    except MetadataBlocked as exc:
+        raise HTTPException(422, str(exc)) from exc
+    retry_id = await Store.enqueue_retry(server_key(), run["library_id"], owner_id, run_id)
+    if retry_id is None:
+        raise HTTPException(409, "No problem books in this run")
+    metadata_automation.wake.set()
+    return {"runId": retry_id}
 
 
 @router.post("/runs/{run_id}/stop")

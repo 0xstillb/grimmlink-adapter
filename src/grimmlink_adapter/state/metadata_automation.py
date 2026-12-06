@@ -10,6 +10,72 @@ from grimmlink_adapter.state.database import get_connection
 
 class MetadataAutomationStore:
     @staticmethod
+    async def prune_run_history(conn: Any, server: str, library_id: int, owner_id: int) -> None:
+        # Keep the current run plus the 19 most recent finished runs. The
+        # lightweight run summaries remain available after details expire.
+        stale = """SELECT id FROM metadata_runs WHERE server=? AND library_id=? AND owner_id=?
+                   AND state NOT IN ('running','queued') ORDER BY created_at DESC LIMIT -1 OFFSET 19"""
+        args = (server, library_id, owner_id)
+        await conn.execute(
+            f"""UPDATE metadata_runs SET result=json_set(result,'$.historyComplete',json('false'),'$.historyExpired',json('true'))
+                WHERE id IN ({stale}) AND EXISTS (SELECT 1 FROM metadata_run_results WHERE run_id=metadata_runs.id)""", args,
+        )
+        await conn.execute(f"DELETE FROM metadata_run_results WHERE run_id IN ({stale})", args)
+        await conn.execute(f"DELETE FROM metadata_retry_targets WHERE run_id IN ({stale})", args)
+
+    @staticmethod
+    async def record_run_book(run_id: str, book_id: int, result: dict[str, Any], progress: dict[str, Any]) -> None:
+        # The outcome and cursor commit together, so a restarted worker cannot
+        # advance past an unrecorded outcome or double-count a completed book.
+        async with get_connection() as conn:
+            await conn.execute(
+                "INSERT OR REPLACE INTO metadata_run_results(run_id,book_id,result) VALUES(?,?,?)",
+                (run_id, book_id, json.dumps(result, ensure_ascii=False)),
+            )
+            await conn.execute(
+                "UPDATE metadata_runs SET result=?,updated_at=? WHERE id=?",
+                (json.dumps(progress, ensure_ascii=False), time.time(), run_id),
+            )
+            await conn.commit()
+
+    @staticmethod
+    async def run_results(run_id: str) -> list[dict[str, Any]]:
+        rows = await MetadataAutomationStore.query(
+            "SELECT book_id,result FROM metadata_run_results WHERE run_id=? ORDER BY book_id", (run_id,),
+        )
+        for row in rows:
+            row["result"] = json.loads(row["result"])
+        return rows
+
+    @staticmethod
+    async def enqueue_retry(server: str, library_id: int, owner_id: int, source_run_id: str) -> str | None:
+        async with get_connection() as conn:
+            await conn.execute("BEGIN IMMEDIATE")
+            async with conn.execute(
+                """SELECT book_id,json_extract(result,'$.title') AS title FROM metadata_run_results
+                   WHERE run_id=? AND json_extract(result,'$.state') IN ('failed','blocked','needs_review','partial')""",
+                (source_run_id,),
+            ) as cursor:
+                targets = await cursor.fetchall()
+            if not targets:
+                await conn.commit()
+                return None
+            await MetadataAutomationStore.prune_run_history(conn, server, library_id, owner_id)
+            run_id, now = str(uuid4()), time.time()
+            await conn.execute(
+                "INSERT INTO metadata_runs(id,server,library_id,owner_id,mode,requested_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+                (run_id, server, library_id, owner_id, "retry", "manual", now, now),
+            )
+            await conn.executemany("INSERT INTO metadata_retry_targets(run_id,book_id,title) VALUES(?,?,?)", ((run_id, row["book_id"], row["title"]) for row in targets))
+            await conn.commit()
+            return run_id
+
+    @staticmethod
+    async def retry_targets(run_id: str) -> dict[int, str | None]:
+        rows = await MetadataAutomationStore.query("SELECT book_id,title FROM metadata_retry_targets WHERE run_id=?", (run_id,))
+        return {int(row["book_id"]): row["title"] for row in rows}
+
+    @staticmethod
     async def query(sql: str, args: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
         async with get_connection() as conn:
             async with conn.execute(sql, args) as cursor:
@@ -58,6 +124,7 @@ class MetadataAutomationStore:
                         await conn.execute("UPDATE metadata_runs SET available_at=0,requested_by='manual' WHERE id=?", (existing["id"],))
                 await conn.commit()
                 return str(existing["id"])
+            await MetadataAutomationStore.prune_run_history(conn, server, library_id, owner_id)
             run_id, now = str(uuid4()), time.time()
             await conn.execute(
                 "INSERT INTO metadata_runs(id,server,library_id,owner_id,mode,requested_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",

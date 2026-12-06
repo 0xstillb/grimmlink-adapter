@@ -962,7 +962,41 @@
   const stateLabels = { queued: "เข้าคิว / รอลองใหม่", running: "กำลังทำงาน", completed: "จบรอบตรวจ", cancelled: "หยุดแล้ว", blocked: "ต้องแก้การตั้งค่า", failed: "พบข้อผิดพลาด", no_source: "ไม่มี OPF/sidecar", waiting_stable: "รอไฟล์นิ่ง", needs_review: "รอตรวจข้อขัดแย้ง", backfill_required: "รอนำเข้าย้อนหลัง", updated: "อัปเดตแล้ว", partial: "อัปเดตบางส่วน", in_sync: "ข้อมูลตรงกัน", preview: "ตัวอย่าง", skipped: "ข้ามตามกติกา", retry_wait: "รอตรวจใหม่" };
   const node = (tag, text = "", className = "") => { const element = document.createElement(tag); element.textContent = text; element.className = className; return element; };
   const apiAutomation = (path, options = {}) => request("/local/automation" + path, { headers: headers(), ...options });
-  const reasonLabels = { storage_unavailable: "อ่าน NAS ไม่ได้ ตรวจ mount และไฟล์ marker แล้วลองใหม่", library_folder_not_configured: "ระบุโฟลเดอร์ย่อยของ Library ใน NAS root แล้วบันทึก", library_folder_unavailable: "ไม่พบโฟลเดอร์ย่อยของ Library บน NAS", library_path_not_mapped: "ยังไม่ได้จับคู่ตำแหน่งไฟล์นี้กับโฟลเดอร์ NAS เปิดการตั้งค่า NAS แล้วจับคู่ทุก path ของ Library จากนั้นบันทึก", background_account_reconnect_required: "กรุณาเชื่อมบัญชีงานเบื้องหลังใหม่", background_account_not_connected: "กรุณาเชื่อมบัญชีงานเบื้องหลังก่อนเริ่มงาน", disable_grimmory_file_persistence_and_moves_or_grant_settings_read: "ตรวจสิทธิ์อ่าน Settings และปิดการเขียน Metadata กลับไฟล์/ย้ายไฟล์ใน Grimmory", multiple_metadata_sources: "พบไฟล์ metadata หลายแบบที่ข้อมูลไม่ตรงกัน เลือกว่าจะใช้ OPF หรือ sidecar ในการตั้งค่า Library", OPFIdentityError: "ยืนยันไฟล์กับหนังสือไม่ได้ ตรวจว่า Grimmory สแกนไฟล์ปัจจุบันแล้ว", library_policy_changed_run_again: "การตั้งค่าเปลี่ยนระหว่างทำงาน กรุณาตรวจอีกครั้ง" };
+  const reasonLabels = { storage_unavailable: "Adapter อ่าน NAS root หรือไฟล์ marker ไม่ได้ ตรวจว่า bind mount /imports ใช้งานได้ และไฟล์ marker ที่ระบุมีอยู่ใต้ NAS root พร้อมสิทธิ์อ่าน แล้วลองบันทึกอีกครั้ง", library_folder_not_configured: "ระบุโฟลเดอร์ย่อยของ Library ใน NAS root แล้วบันทึก", library_folder_unavailable: "ไม่พบโฟลเดอร์ย่อยของ Library บน NAS", library_path_not_mapped: "ยังไม่ได้จับคู่ตำแหน่งไฟล์นี้กับโฟลเดอร์ NAS เปิดการตั้งค่า NAS แล้วจับคู่ทุก path ของ Library จากนั้นบันทึก", background_account_reconnect_required: "กรุณาเชื่อมบัญชีงานเบื้องหลังใหม่", background_account_not_connected: "กรุณาเชื่อมบัญชีงานเบื้องหลังก่อนเริ่มงาน", disable_grimmory_file_persistence_and_moves_or_grant_settings_read: "ตรวจสิทธิ์อ่าน Settings และปิดการเขียน Metadata กลับไฟล์/ย้ายไฟล์ใน Grimmory", multiple_metadata_sources: "พบไฟล์ metadata หลายแบบที่ข้อมูลไม่ตรงกัน เลือกว่าจะใช้ OPF หรือ sidecar ในการตั้งค่า Library", OPFIdentityError: "ยืนยันไฟล์กับหนังสือไม่ได้ ตรวจว่า Grimmory สแกนไฟล์ปัจจุบันแล้ว", library_policy_changed_run_again: "การตั้งค่าเปลี่ยนระหว่างทำงาน กรุณาตรวจอีกครั้ง" };
+  Object.assign(reasonLabels, {
+    metadata_source_invalid: "อ่านไฟล์ OPF หรือ metadata sidecar ไม่ได้ ตรวจรูปแบบและเนื้อหาของไฟล์ แล้วลองตรวจใหม่",
+    book_file_not_found: "ไม่พบไฟล์หนังสือหรือไฟล์ Metadata ที่ต้องใช้ ไฟล์อาจถูกย้ายหรือลบ ตรวจตำแหน่ง NAS และสแกน Library ใน Grimmory ใหม่",
+    FileNotFoundError: "ไม่พบไฟล์ที่ต้องใช้ ตรวจว่าไฟล์หนังสือและ Metadata ยังอยู่ใน NAS แล้วสแกน Library ใน Grimmory ใหม่",
+    book_file_access_denied: "อ่านไฟล์หนังสือไม่ได้ ตรวจสิทธิ์เข้าถึงไฟล์และโฟลเดอร์ NAS ของ Adapter",
+    PermissionError: "อ่านไฟล์ไม่ได้ ตรวจสิทธิ์เข้าถึงไฟล์และโฟลเดอร์ NAS ของ Adapter",
+    root_not_configured: "ยังไม่ได้ตั้งค่าโฟลเดอร์ NAS ใน Adapter ตรวจการตั้งค่าแล้วลองใหม่",
+    configured_roots_changed_remap_library: "โฟลเดอร์ NAS ที่ตั้งค่าเปลี่ยนไป กรุณาจับคู่โฟลเดอร์ของ Library ใหม่",
+    invalid_storage_marker: "ตำแหน่งไฟล์ marker ไม่ถูกต้อง ตรวจการตั้งค่า NAS ของ Library",
+    invalid_library_folder: "ตำแหน่งโฟลเดอร์ Library ไม่ถูกต้อง เลือกโฟลเดอร์ใน NAS ใหม่",
+    file_path_escape: "ตำแหน่งไฟล์หนังสืออยู่นอกโฟลเดอร์ที่ตั้งค่า ตรวจการจับคู่โฟลเดอร์ NAS",
+    cover_path_escape: "ตำแหน่งไฟล์ปกอยู่นอกโฟลเดอร์ที่ตั้งค่า ตรวจข้อมูลปกใน Metadata",
+    library_snapshot_changed: "รายการหนังสือเปลี่ยนระหว่างตรวจ กรุณาเริ่มตรวจใหม่",
+    link_grimmory_account_with_refresh_token_first: "กรุณาเชื่อมบัญชีงานเบื้องหลังกับ Grimmory อีกครั้ง",
+    grimmory_refresh_token_required_for_background_sync: "บัญชีงานเบื้องหลังต้องเชื่อมต่อใหม่เพื่อรับสิทธิ์ทำงานต่อเนื่อง",
+    book_hash_not_found: "ไม่พบหนังสือที่ตรงกับไฟล์ใน Grimmory ตรวจไฟล์และสแกน Library ใหม่",
+    book_hash_ambiguous: "พบหนังสือหลายเล่มที่ตรงกับไฟล์ ตรวจไฟล์ซ้ำใน Grimmory ก่อนลองใหม่",
+    identity_lookup_unavailable: "ตรวจสอบหนังสือกับ Grimmory ไม่สำเร็จ ตรวจการเชื่อมต่อแล้วลองใหม่",
+    book_identity_unverified: "ยืนยันว่าไฟล์ตรงกับหนังสือไม่ได้ ตรวจไฟล์และสแกน Library ใน Grimmory ใหม่",
+    book_not_in_library: "ไม่พบหนังสือเล่มนี้ใน Library แล้ว ตรวจว่าหนังสือถูกลบหรือย้ายไปที่อื่นหรือไม่",
+    file_identity_mismatch: "ไฟล์ไม่ตรงกับหนังสือใน Grimmory ตรวจตำแหน่งไฟล์และสแกน Library ใหม่",
+    book_moved_to_another_library: "หนังสือถูกย้ายไป Library อื่น ตรวจการตั้งค่า Library แล้วลองใหม่",
+    metadata_lock_state_unavailable: "ตรวจสถานะล็อก Metadata ไม่สำเร็จ ตรวจการเชื่อมต่อ Grimmory แล้วลองใหม่",
+    book_file_changed_during_metadata_update: "ไฟล์หนังสือเปลี่ยนระหว่างตรวจ รอให้ไฟล์นิ่งแล้วลองใหม่",
+    source_changed_during_metadata_update: "ไฟล์ Metadata เปลี่ยนระหว่างตรวจ รอให้ไฟล์นิ่งแล้วลองใหม่",
+    library_policy_missing: "ยังไม่ได้ตั้งค่า Metadata ของ Library ตรวจการตั้งค่าแล้วลองใหม่",
+    library_or_metadata_permission_denied: "บัญชีไม่มีสิทธิ์จัดการ Metadata ของ Library ตรวจสิทธิ์ใน Grimmory",
+    grimmory_unavailable: "ติดต่อ Grimmory ไม่ได้ ตรวจว่า Grimmory ทำงานอยู่และ Adapter เชื่อมต่อได้",
+    background_credential_key_unavailable: "อ่านข้อมูลบัญชีงานเบื้องหลังไม่ได้ ตรวจการตั้งค่า Adapter และเชื่อมบัญชีใหม่",
+    account_identity_mismatch: "บัญชี Grimmory ไม่ตรงกับบัญชีงานเบื้องหลัง กรุณาเชื่อมบัญชีใหม่",
+    OfficialBadResponseError: "Grimmory ตอบกลับผิดพลาด ตรวจสถานะและ log ของ Grimmory แล้วลองใหม่"
+  });
+  const issueMessage = (reason, state) => reasonLabels[reason] || (state === "needs_review" ? "ข้อมูลต้องตรวจสอบ เปิดรายละเอียดรายหนังสือเพื่อดูและเลือกค่าที่ต้องการ" : state === "partial" ? "ดำเนินการได้บางส่วน เปิดรายละเอียดรายหนังสือเพื่อตรวจสอบ" : "ตรวจรายละเอียดรายหนังสือและ log ของ Adapter แล้วลองใหม่");
+  const automationErrorMessage = error => reasonLabels[error?.message] || error?.message || "เกิดข้อผิดพลาด กรุณาลองใหม่";
   const currentLibrary = () => autoData?.libraries.find(library => String(library.id) === $("automationLibrary").value);
   const browseFolder = async (rootIndex, folder, parent) => {
     const data = await apiAutomation(`/roots/${rootIndex}/folders?parent=${encodeURIComponent(parent)}`);
@@ -995,7 +1029,7 @@
       folder.onchange = () => { const value = folder.value; if (value === "__up__") { const parts = folder.dataset.current.split("/"); parts.pop(); loadFolder(parts.join("/") || "."); } else if (value !== folder.dataset.current) loadFolder(value); };
       if (root.value) loadFolder(mapping?.localSubpath || ".");
       const rootLabel = node("label", `Grimmory: ${path.path}`); rootLabel.htmlFor = root.id;
-      const markerLabel = node("label", "ไฟล์ marker บน NAS (เทียบจาก root)"); markerLabel.htmlFor = marker.id;
+      const markerLabel = node("label", "ไฟล์ marker ที่มีอยู่แล้วบน NAS (เทียบจาก root และต้องอ่านได้)"); markerLabel.htmlFor = marker.id;
       const folderLabel = node("label", "โฟลเดอร์ของ Library บน NAS (เลือกเข้าไปจนถึงโฟลเดอร์หนังสือ)"); folderLabel.htmlFor = folder.id;
       rootField.append(rootLabel, root); folderField.append(folderLabel, folder); markerField.append(markerLabel, marker); row.append(rootField, folderField, markerField); $("automationMappings").append(row);
     }
@@ -1024,7 +1058,7 @@
     renderPolicy();
   };
   const automationAction = (id, label, action) => work(id, label, async () => {
-    try { await action(); } catch (error) { say("automationMessage", error.message, "error"); }
+    try { await action(); } catch (error) { say("automationMessage", automationErrorMessage(error), "error"); }
   });
   $("loadAutomation").onclick = () => automationAction("loadAutomation", "กำลังโหลด…", loadAutomation);
   $("bindAutomation").onclick = () => automationAction("bindAutomation", "กำลังเชื่อม…", async () => {
@@ -1064,11 +1098,13 @@
       }
       activityHasWork = hasWork(data.runs);
       const runs = $("automationRuns");
+      const expandedRuns = new Set(Array.from(runs.querySelectorAll("details[data-run-id][open]"), detail => detail.dataset.runId));
       runs.replaceChildren(node("h3", "งานล่าสุดของ " + library.name));
       for (const run of data.runs.slice(0, 5)) {
         const line = node("div", "", "check");
         const manual = run.requested_by !== "auto";
-        line.append(node("strong", `${manual ? "นำเข้า Metadata ด้วยมือ" : "ตรวจ Auto"} · ${stateLabels[run.state] || run.state}`));
+        const runLabel = run.mode === "retry" ? "ตรวจซ้ำเล่มที่มีปัญหา" : manual ? "นำเข้า Metadata ด้วยมือ" : "ตรวจ Auto";
+        line.append(node("strong", `${runLabel} · ${stateLabels[run.state] || run.state}`));
         const checked = Math.max(0, Number(run.result.checked) || 0);
         const total = Number(run.result.total);
         const hasTotal = run.result.total !== undefined && Number.isFinite(total) && total >= 0;
@@ -1080,9 +1116,13 @@
         meter.max = 100; if (percent !== null) meter.value = percent; else if (terminal) meter.value = 0;
         meter.setAttribute("aria-label", `${manual ? "นำเข้า Metadata" : "ตรวจ Auto"}: ${hasTotal ? `ตรวจแล้ว ${checked} จาก ${total} เล่ม ${percent}%` : phase}`);
         progressBox.append(progressHead, meter); line.append(progressBox);
+        if (run.state === "running" && run.result.currentBook) {
+          const current = run.result.currentBook;
+          line.append(node("p", `กำลังตรวจเล่มที่ ${current.number}: ${current.title || "หนังสือ #" + current.bookId}`, "helper"));
+        }
         if (hasTotal) {
           const counts = run.result.counts || {};
-          const outcomes = [["อัปเดตแล้ว", counts.updated], ["ข้อมูลตรงกัน", counts.in_sync], ["ไม่มีไฟล์ Metadata", counts.no_source], ["รอไฟล์นิ่ง", counts.waiting_stable], ["ต้องตรวจสอบ", counts.blocked], ["ผิดพลาด", counts.failed]].filter(([, count]) => count > 0).map(([label, count]) => `${label} ${count}`);
+          const outcomes = [["อัปเดตแล้ว", counts.updated], ["ข้อมูลตรงกัน", counts.in_sync], ["ไม่มีไฟล์ Metadata", counts.no_source], ["รอไฟล์นิ่ง", counts.waiting_stable], ["ต้องตรวจสอบ", (Number(counts.blocked) || 0) + (Number(counts.needs_review) || 0)], ["สำเร็จบางส่วน", counts.partial], ["ผิดพลาด", counts.failed]].filter(([, count]) => count > 0).map(([label, count]) => `${label} ${count}`);
           line.append(node("p", `${phase}${outcomes.length ? " · " + outcomes.join(" · ") : ""}`, "helper"));
           const missing = run.result.missingMetadata || [];
           if (missing.length) {
@@ -1094,9 +1134,48 @@
           }
         }
         line.append(node("p", `อัปเดตล่าสุด ${new Date(run.updated_at * 1000).toLocaleString("th-TH")}`, "helper"));
-        if (run.result.reason) line.append(node("p", reasonLabels[run.result.reason] || run.result.reason, "feedback"));
+        if (run.result.reason) line.append(node("p", issueMessage(run.result.reason, run.state), "feedback"));
         if (run.result.retryAt) line.append(node("p", "ลองใหม่ " + new Date(run.result.retryAt * 1000).toLocaleString("th-TH"), "helper"));
         if (run.result.waitingForLibrary?.length) line.append(node("p", `รอ Grimmory เพิ่มเข้า Library ${run.result.waitingForLibrary.length} ไฟล์ (แสดงสูงสุด 100)`, "helper"));
+        const issueCount = ["failed", "blocked", "needs_review", "partial"].reduce((sum, state) => sum + (Number(run.result.counts?.[state]) || 0), 0);
+        if (terminal && run.result.historyComplete && issueCount) {
+          const details = node("details"), body = node("div");
+          details.dataset.runId = String(run.id);
+          details.append(node("summary", `ดูเล่มที่มีปัญหาในรอบนี้ (${issueCount})`), body);
+          let loaded = false;
+          details.ontoggle = async () => {
+            if (!details.open || loaded) return;
+            loaded = true; body.replaceChildren(node("p", "กำลังโหลดผลของรอบนี้…", "helper"));
+            const loadPage = async offset => {
+              const page = await apiAutomation(`/runs/${encodeURIComponent(run.id)}/results?offset=${offset}`);
+              if (!details.isConnected) return;
+              if (!offset) body.replaceChildren();
+              for (const item of page.items) {
+                const result = item.result;
+                body.append(node("strong", `${result.title || "หนังสือ #" + item.book_id} · ${stateLabels[result.state] || result.state}`), node("p", issueMessage(result.reason, result.state), "feedback"));
+              }
+              if (offset + page.items.length < page.total) {
+                const more = node("button", "แสดงเล่มถัดไป");
+                more.onclick = async () => { more.disabled = true; try { await loadPage(offset + page.items.length); more.remove(); } catch (error) { more.disabled = false; say("automationMessage", automationErrorMessage(error), "error"); } };
+                body.append(more);
+              }
+            };
+            try { await loadPage(0); } catch (error) { loaded = false; body.replaceChildren(node("p", automationErrorMessage(error), "feedback")); }
+          };
+          line.append(details); details.open = expandedRuns.has(String(run.id));
+          const retry = node("button", "ตรวจซ้ำเฉพาะเล่มที่มีปัญหา");
+          retry.onclick = async () => {
+            retry.disabled = true;
+            try {
+              await apiAutomation(`/runs/${encodeURIComponent(run.id)}/retry`, { method: "POST" });
+              say("automationMessage", "เข้าคิวตรวจซ้ำเฉพาะเล่มที่มีปัญหาแล้ว", "success");
+              await refreshActivity();
+            } catch (error) { say("automationMessage", automationErrorMessage(error), "error"); retry.disabled = false; }
+          };
+          line.append(retry);
+        } else if (terminal && issueCount && !run.result.historyComplete) {
+          line.append(node("p", run.result.historyExpired ? "รายละเอียดรอบนี้หมดระยะจัดเก็บแล้ว กรุณาตรวจใหม่เพื่อเก็บรายละเอียด" : "รอบนี้สร้างก่อนระบบเก็บผลแยกรอบ จึงไม่มีรายชื่อย้อนหลัง กรุณาตรวจใหม่เพื่อเก็บรายละเอียด", "helper"));
+        }
         if (["running", "queued"].includes(run.state)) {
           const stop = node("button", "หยุดงานรอบนี้"); stop.onclick = async () => { stop.disabled = true; try { await apiAutomation(`/runs/${run.id}/stop`, { method: "POST" }); await refreshActivity(); } catch (error) { say("automationMessage", error.message, "error"); } }; line.append(stop);
         }
@@ -1107,7 +1186,18 @@
       const area = $("automationResults");
       const expanded = new Set(Array.from(area.querySelectorAll("details[open]"), detail => detail.dataset.activityKey));
       area.replaceChildren();
-      area.append(node("h3", "ผลรายหนังสือ · ล่าสุดไม่เกิน 200 เล่ม"));
+      const issues = data.items.filter(item => ["failed", "blocked", "needs_review", "partial"].includes(item.result?.state));
+      if (issues.length) {
+        const issueBox = node("div", "", "check");
+        issueBox.append(node("h3", "ปัญหาล่าสุดของ Library"), node("p", "สถานะล่าสุดของแต่ละเล่ม อาจมาจากคนละรอบตรวจ · แสดงปัญหาสูงสุด 10 เล่ม", "helper"));
+        for (const item of issues.slice(0, 10)) {
+          const result = item.result;
+          issueBox.append(node("strong", `${result.title || "หนังสือ #" + item.book_id} · ${stateLabels[result.state] || result.state}`), node("p", issueMessage(result.reason, result.state), "feedback"));
+        }
+        if (issues.length > 10) issueBox.append(node("p", `ยังมีปัญหาอีกอย่างน้อย ${issues.length - 10} เล่ม ดูผลรายหนังสือด้านล่าง`, "helper"));
+        area.append(issueBox);
+      }
+      area.append(node("h3", "ผลรายหนังสือ · แสดงปัญหาก่อน รวมไม่เกิน 200 เล่ม"));
       for (const item of data.items) {
         const { title, state, cover } = item.result;
         const details = node("details");
@@ -1129,7 +1219,7 @@
             const { result } = await apiAutomation(bookEndpoint + "/activity");
             if (session !== sessionToken || !details.isConnected) return;
             body.replaceChildren();
-            if (result.reason) body.append(node("p", reasonLabels[result.reason] || "งานนี้ต้องตรวจสอบเพิ่มเติม", "feedback"));
+            if (result.reason || ["failed", "blocked", "needs_review", "partial"].includes(result.state)) body.append(node("p", issueMessage(result.reason, result.state), "feedback"));
             const technical = node("details"), technicalSummary = node("summary", "รายละเอียดทางเทคนิค");
             technical.append(technicalSummary, node("pre", JSON.stringify(result, null, 2))); body.append(technical);
             for (const field of Object.keys(result.conflicts || {})) {
