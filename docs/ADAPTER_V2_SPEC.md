@@ -168,6 +168,10 @@ detected by this cache. Because the upstream download is addressed by book ID,
 a file replacement between verification and streaming cannot be ruled out without
 an upstream file-ID-specific download API.
 
+The application reuses up to four read-only Grimmory identity database
+connections. Failed or cancelled queries discard their connection, idle
+connections are recycled, and the application closes the pool on shutdown.
+
 The Localhost/LAN management UI signs in with the ordinary Grimmory web account through `POST /local/auth/session`. Its Adapter session keeps the Official access/refresh credentials in memory. The operator explicitly connects the background metadata account, which stores its refresh credential encrypted. Reader sessions use KOSync credentials supplied by Readest or KOReader to `POST /auth/session`. On first Reader authentication, if Grimmory verifies the KOReader key and its username exactly matches the already-bound Metadata account, the Adapter validates that account's JWT profile and creates the encrypted Reader link automatically. This avoids a separate CLI step while preserving the same-user check. A different Reader account must first be connected as the background account or explicitly linked.
 
 ### Setup and diagnostics UI

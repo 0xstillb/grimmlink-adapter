@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncGenerator
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
@@ -303,3 +303,70 @@ async def test_enabled_lookup_rejects_missing_connection_settings() -> None:
     config = Settings(GRIMMORY_DB_ENABLED=True)
     with pytest.raises(GrimmoryIdentityLookupError, match="settings are incomplete"):
         await GrimmoryIdentityLookup(config).lookup_current_hash(HASH)
+
+
+@pytest.mark.asyncio
+async def test_runtime_reuses_and_closes_identity_database_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+    from grimmlink_adapter.official import identity_lookup as lookup_module
+    from grimmlink_adapter.official.runtime import start_runtime, stop_runtime
+
+    cursor = _FakeCursor([{"book_id": 25, "book_file_id": 25, "current_hash": HASH, "initial_hash": HASH}])
+    connection = _FakeConnection(cursor)
+    class Pool:
+        closed = False
+        release_count = 0
+        async def acquire(self) -> _FakeConnection:
+            return connection
+        def release(self, conn: _FakeConnection) -> None:
+            assert conn is connection
+            self.release_count += 1
+        def close(self) -> None:
+            self.closed = True
+        async def wait_closed(self) -> None:
+            pass
+
+    pool = Pool()
+    create = AsyncMock(return_value=pool)
+    monkeypatch.setattr(lookup_module.aiomysql, "create_pool", create)
+    config = Settings(GRIMMORY_DB_ENABLED=True, GRIMMORY_DB_HOST="db", GRIMMORY_DB_USER="ro",
+                      GRIMMORY_DB_PASSWORD=SecretStr("secret"))
+    await start_runtime()
+    try:
+        assert await GrimmoryIdentityLookup(config).lookup_current_hash(HASH) == [_candidate()]
+        assert await GrimmoryIdentityLookup(config).lookup_current_hash(HASH) == [_candidate()]
+        create.assert_awaited_once()
+        assert create.await_args.kwargs["maxsize"] == 4
+        assert pool.release_count == 2
+        assert not connection.closed
+    finally:
+        await stop_runtime()
+    assert pool.closed
+
+
+@pytest.mark.asyncio
+async def test_runtime_discards_failed_identity_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    from grimmlink_adapter.official import identity_lookup as lookup_module
+    from grimmlink_adapter.official.runtime import start_runtime, stop_runtime
+
+    connection = _FakeConnection(_FakeCursor([]))
+    pool = AsyncMock()
+    replacement = _FakeConnection(_FakeCursor([]))
+    pool.acquire = AsyncMock(side_effect=[connection, replacement])
+    pool.release = Mock()
+    pool.close = Mock()
+    monkeypatch.setattr(lookup_module.aiomysql, "create_pool", AsyncMock(return_value=pool))
+    monkeypatch.setattr(GrimmoryIdentityLookup, "_fetch_rows", AsyncMock(side_effect=[
+        TimeoutError("private"), [{"book_id": 25, "book_file_id": 25, "current_hash": HASH, "initial_hash": HASH}],
+    ]))
+    config = Settings(GRIMMORY_DB_ENABLED=True, GRIMMORY_DB_HOST="db", GRIMMORY_DB_USER="ro",
+                      GRIMMORY_DB_PASSWORD=SecretStr("secret"))
+    await start_runtime()
+    try:
+        with pytest.raises(GrimmoryIdentityLookupError, match="lookup failed"):
+            await GrimmoryIdentityLookup(config).lookup_current_hash(HASH)
+        assert connection.closed
+        pool.release.assert_called_once_with(connection)
+        assert await GrimmoryIdentityLookup(config).lookup_current_hash(HASH) == [_candidate()]
+        assert not replacement.closed
+    finally:
+        await stop_runtime()

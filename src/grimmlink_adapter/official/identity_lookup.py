@@ -191,8 +191,24 @@ class GrimmoryIdentityLookup:
                 "Grimmory read-only DB lookup is enabled but its connection settings are incomplete"
             )
 
+        from grimmlink_adapter.official.runtime import current_runtime
+
         conn: aiomysql.Connection | None = None
+        pool: Any = None
         try:
+            runtime = current_runtime()
+            if runtime is not None:
+                pool = await runtime.identity_pool(self.config)
+                pooled_conn = await asyncio.wait_for(pool.acquire(), timeout=self.config.GRIMMORY_DB_CONNECT_TIMEOUT + 1.0)
+                conn = pooled_conn
+                try:
+                    rows = await asyncio.wait_for(
+                        self._fetch_rows(pooled_conn, query, book_hash), timeout=self.config.GRIMMORY_DB_QUERY_TIMEOUT,
+                    )
+                except BaseException:
+                    pooled_conn.close()
+                    raise
+                return [self._candidate(row) for row in rows]
             ssl_context: ssl.SSLContext | None = None
             if self.config.GRIMMORY_DB_SSL_CA:
                 ssl_context = ssl.create_default_context(cafile=self.config.GRIMMORY_DB_SSL_CA)
@@ -227,7 +243,10 @@ class GrimmoryIdentityLookup:
             ) from exc
         finally:
             if conn is not None:
-                conn.close()
+                if pool is not None:
+                    pool.release(conn)
+                else:
+                    conn.close()
 
     @staticmethod
     async def _fetch_rows(
