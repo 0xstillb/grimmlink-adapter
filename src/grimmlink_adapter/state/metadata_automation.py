@@ -10,6 +10,31 @@ from grimmlink_adapter.state.database import get_connection
 
 class MetadataAutomationStore:
     @staticmethod
+    async def reconcile_library_presence(server: str, library_id: int, run_id: str, book_ids: set[int]) -> bool:
+        """Apply a completely discovered catalog atomically, unless the run was stopped."""
+        async with get_connection() as conn:
+            await conn.execute("BEGIN IMMEDIATE")
+            async with conn.execute(
+                "SELECT cancel_requested FROM metadata_runs WHERE id=? AND server=? AND library_id=?",
+                (run_id, server, library_id),
+            ) as cursor:
+                run = await cursor.fetchone()
+            if not run or run["cancel_requested"]:
+                await conn.rollback()
+                return False
+            await conn.execute("CREATE TEMP TABLE observed_books (book_id INTEGER PRIMARY KEY)")
+            await conn.executemany("INSERT INTO observed_books(book_id) VALUES(?)", ((book_id,) for book_id in book_ids))
+            await conn.execute(
+                """UPDATE metadata_items SET is_present = CASE
+                       WHEN book_id IN (SELECT book_id FROM observed_books) THEN 1 ELSE 0 END
+                   WHERE server=? AND library_id=? AND is_present != CASE
+                       WHEN book_id IN (SELECT book_id FROM observed_books) THEN 1 ELSE 0 END""",
+                (server, library_id),
+            )
+            await conn.commit()
+            return True
+
+    @staticmethod
     async def prune_run_history(conn: Any, server: str, library_id: int, owner_id: int) -> None:
         # Keep the current run plus the 19 most recent finished runs. The
         # lightweight run summaries remain available after details expire.

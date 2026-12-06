@@ -520,12 +520,14 @@ class MetadataAutomation:
                     result["historyComplete"] = True
                     targets = await Store.retry_targets(run["id"])
                     remaining = dict(targets)
+                    snapshot_ids: set[int] = set()
                     known: set[Path] = set()
                     total = 0
                     async for page in client.iter_library_book_pages(run["library_id"], bearer):
                         if await self.cancelled(run["id"]):
                             await self.progress(run["id"], result, "cancelled")
                             return
+                        snapshot_ids.update(book["id"] for book in page)
                         if targets:
                             page = [book for book in page if book["id"] in targets]
                             for book in page:
@@ -540,6 +542,9 @@ class MetadataAutomation:
                         total += len(missing)
                     result["waitingForLibrary"] = [] if targets else await asyncio.to_thread(pending_sources, known, roots, policy)
                     del known
+                    if not await Store.reconcile_library_presence(server_key(), run["library_id"], run["id"], snapshot_ids):
+                        await self.progress(run["id"], result, "cancelled")
+                        return
                     result.update(total=total, phase="processing", position=0)
                     await self.progress(run["id"], result)
                 batch = await Store.book_batch(run["id"], result["position"], 20)
@@ -554,6 +559,7 @@ class MetadataAutomation:
                         verified_at = time.monotonic()
                     result["currentBook"] = {"bookId": book["id"], "title": book.get("title"), "number": result["position"] + 1}
                     await self.progress(run["id"], result)
+                    failure_reason = None
                     try:
                         if book.get("_retry_missing"):
                             raise MetadataBlocked("book_not_in_library")
@@ -571,16 +577,18 @@ class MetadataAutomation:
                             # A missing book may be transient even though the NAS is still online.
                             await asyncio.to_thread(check_storage, policy)
                         state = "blocked" if isinstance(exc, MetadataBlocked) else "failed"
-                        item = await Store.item(server_key(), row["library_id"], book["id"])
-                        item["result"] = {"state": state, "reason": metadata_failure_reason(exc), "title": book.get("title"), "book_id": book["id"]}
-                        await Store.save_item(server_key(), row["library_id"], book["id"], item.get("file_id", 0), item)
+                        failure_reason = metadata_failure_reason(exc)
+                        if not book.get("_retry_missing"):
+                            item = await Store.item(server_key(), row["library_id"], book["id"])
+                            item["result"] = {"state": state, "reason": failure_reason, "title": book.get("title"), "book_id": book["id"]}
+                            await Store.save_item(server_key(), row["library_id"], book["id"], item.get("file_id", 0), item)
                     result["checked"] += 1
                     result["position"] += 1
                     result["counts"][state] = result["counts"].get(state, 0) + 1
                     if state == "no_source" and len(result.setdefault("missingMetadata", [])) < 5:
                         result["missingMetadata"].append({"bookId": book["id"], "title": book.get("title")})
                     item = await Store.item(server_key(), row["library_id"], book["id"])
-                    snapshot = {"state": state, "title": book.get("title"), "reason": item["result"].get("reason")}
+                    snapshot = {"state": state, "title": book.get("title"), "reason": failure_reason or item["result"].get("reason")}
                     result.pop("currentBook", None)
                     await Store.record_run_book(run["id"], book["id"], snapshot, result)
                     if run["requested_by"] == "auto" and self.wake.is_set() and result["position"] < result["total"]:

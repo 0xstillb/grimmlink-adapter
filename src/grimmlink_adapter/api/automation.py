@@ -190,7 +190,7 @@ async def activity(
                            'state', json_extract(result,'$.state'),
                            'reason', json_extract(result,'$.reason'),
                            'cover', json_extract(result,'$.cover')) AS result
-               FROM metadata_items WHERE server=? AND library_id=?
+               FROM metadata_items WHERE server=? AND library_id=? AND is_present=1
                ORDER BY CASE WHEN json_extract(result,'$.state') IN ('failed','blocked','needs_review','partial')
                              THEN 0 ELSE 1 END, updated_at DESC LIMIT 200""",
             (server_key(), library_id),
@@ -203,7 +203,7 @@ async def activity(
         for row in [*items, *events]:
             row["result"] = json.loads(row["result"])
         return {"runs": runs, "items": items, "events": events}
-    items = await Store.query("SELECT book_id,file_id,result,updated_at FROM metadata_items WHERE server=? AND library_id=? ORDER BY updated_at DESC LIMIT 200", (server_key(), library_id))
+    items = await Store.query("SELECT book_id,file_id,result,updated_at FROM metadata_items WHERE server=? AND library_id=? AND is_present=1 ORDER BY updated_at DESC LIMIT 200", (server_key(), library_id))
     events = await Store.query("SELECT id,book_id,result,created_at FROM metadata_events WHERE server=? AND library_id=? ORDER BY id DESC LIMIT 100", (server_key(), library_id))
     for row in [*items, *events]:
         row["result"] = json.loads(row["result"])
@@ -220,7 +220,7 @@ async def book_activity(
     async with OfficialGrimmoryClient() as client:
         await client.get_library(library_id, creds.bearer_token or "")
     rows = await Store.query(
-        "SELECT result FROM metadata_items WHERE server=? AND library_id=? AND book_id=?",
+        "SELECT result FROM metadata_items WHERE server=? AND library_id=? AND book_id=? AND is_present=1",
         (server_key(), library_id, book_id),
     )
     if not rows:
