@@ -138,9 +138,11 @@ The current Grimmory 3.5.0 API reference documents [progress](https://grimmory.o
 | `GET /capabilities` | Report negotiated server and client features. |
 | `GET /books/resolve?hash={hash}` | Resolve a verified book and primary file. |
 | `GET /books/{bookId}/hash` | Verify the accessible primary file against the read-only Grimmory identity lookup and return its current hash for a shelf download. Requires the configured identity DB. |
+| `GET /books/{bookId}/primary-content?fileId=…` | Download an accessible book's current primary file using the file ID from a shelf snapshot. The Adapter verifies the current primary file and an unambiguous current hash against the read-only identity DB before streaming. This route does not verify current shelf membership. If the file changed, it returns 409. Existing `/content?hash=…` clients are unchanged. |
+
 | `GET /books/{bookId}/content?hash={hash}` | Verify the hash resolves to this book, then stream the content file. |
 | `GET /shelves` | List regular shelves. Magic shelves are not part of the v2 contract. |
-| `GET /shelves/{shelfId}/items` | List regular shelf membership with pagination/cursor. |
+| `GET /shelves/{shelfId}/items` | List regular shelf membership with pagination/cursor. Each book advertises `primaryContentSupported` when the read-only identity database is enabled; clients without that flag keep using hash-based downloads. |
 | `PUT /shelves/{shelfId}/items/{bookId}` | Add a book to a regular shelf; repeat assignment is safe by resource semantics. |
 | `DELETE /shelves/{shelfId}/items/{bookId}` | Remove regular shelf membership only; never delete the Grimmory book. Repeating the removal is safe by resource semantics. |
 | `GET /progress/{bookHash}?reader={koreader\|readest}` | Return the position projection for the requesting reader. |
@@ -157,6 +159,14 @@ The current Grimmory 3.5.0 API reference documents [progress](https://grimmory.o
 | `POST /local/metadata/apply` | Apply a reviewed preview through Grimmory's supported APIs. Successful repeats are suppressed by the recorded source fingerprint; the request `operationId` is correlation only. |
 
 Adapter session tokens expire after eight hours and are stored in process memory. An Adapter restart revokes existing sessions. Run one worker/replica; multi-worker or multi-replica deployment requires a shared session store first.
+
+Reader sessions reuse the verified linked Grimmory identity for up to 60 seconds,
+bounded by the upstream token expiry. A 401 invalidates that cached identity;
+session revocation or Adapter restart clears it too. Grimmory still checks book
+access and serves the file. Account changes can take up to 60 seconds to be
+detected by this cache. Because the upstream download is addressed by book ID,
+a file replacement between verification and streaming cannot be ruled out without
+an upstream file-ID-specific download API.
 
 The Localhost/LAN management UI signs in with the ordinary Grimmory web account through `POST /local/auth/session`. Its Adapter session keeps the Official access/refresh credentials in memory. The operator explicitly connects the background metadata account, which stores its refresh credential encrypted. Reader sessions use KOSync credentials supplied by Readest or KOReader to `POST /auth/session`. On first Reader authentication, if Grimmory verifies the KOReader key and its username exactly matches the already-bound Metadata account, the Adapter validates that account's JWT profile and creates the encrypted Reader link automatically. This avoids a separate CLI step while preserving the same-user check. A different Reader account must first be connected as the background account or explicitly linked.
 

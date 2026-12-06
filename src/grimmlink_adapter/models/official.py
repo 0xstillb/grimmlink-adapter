@@ -93,6 +93,7 @@ class OfficialAppBookSummaryDTO(BaseModel):
     authors: list[str] | None = None
     seriesName: str | None = None
     seriesNumber: float | None = None
+    language: str | None = None
     primaryFileId: int | None = None
     primaryFileType: str | None = None
     primaryFileName: str | None = None

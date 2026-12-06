@@ -89,6 +89,7 @@ def _normalize_book(value: dict[str, Any], shelf_type: str) -> GrimmlinkBookSumm
             bookHash=None,
             seriesName=app_book.seriesName,
             seriesNumber=app_book.seriesNumber,
+            language=app_book.language,
         )
     try:
         book = OfficialBookDTO.model_validate(value)
@@ -130,6 +131,7 @@ def _normalize_book(value: dict[str, Any], shelf_type: str) -> GrimmlinkBookSumm
         bookHash=None,
         seriesName=series_name,
         seriesNumber=series_number,
+        language=metadata.get("language") if isinstance(metadata.get("language"), str) else None,
     )
 
 

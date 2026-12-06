@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, R
 from fastapi.responses import FileResponse, StreamingResponse
 
 from grimmlink_adapter.api.books import (
+    _stream_book,
     download_book,
     get_book_by_hash,
     get_supported_read_statuses,
@@ -214,6 +215,19 @@ async def get_content(
     return await download_book(book_id, creds)
 
 
+@router.get("/books/{book_id}/primary-content")
+async def get_primary_content(
+    book_id: int,
+    file_id: int = Query(..., gt=0, alias="fileId"),
+    creds: ClientCredentials = Depends(require_v2_credentials),
+) -> StreamingResponse:
+    """Download a verified primary file from an authenticated shelf snapshot.
+
+    Access is checked by Grimmory. This does not assert current shelf membership.
+    """
+    return await _stream_book(book_id, creds, expected_file_id=file_id)
+
+
 @router.get("/books/{book_id}/hash")
 async def get_primary_file_hash(
     book_id: int,
@@ -258,7 +272,10 @@ async def list_shelf_items(
     cursor: str | None = Query(None),
     creds: ClientCredentials = Depends(require_v2_credentials),
 ) -> list[GrimmlinkBookSummary]:
-    return await _shelf_service.list_shelf_books("regular", shelf_id, creds, limit, offset, cursor)
+    books = await _shelf_service.list_shelf_books("regular", shelf_id, creds, limit, offset, cursor)
+    if settings.GRIMMORY_DB_ENABLED:
+        return [book.model_copy(update={"primaryContentSupported": True}) for book in books]
+    return books
 
 
 @router.put("/shelves/{shelf_id}/items/{book_id}")

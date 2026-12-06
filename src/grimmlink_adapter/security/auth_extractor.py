@@ -206,6 +206,12 @@ async def require_v2_credentials(
         raise HTTPException(status_code=403, detail="Metadata UI session cannot access reader API routes.")
     if adapter_session.official_access_token:
         return await _official_session_credentials(token, adapter_session)
+    from grimmlink_adapter.services.request_auth import VerifiedBearer
+
+    cached = await AdapterSessionStore.get_reader_bearer(token, adapter_session)
+    if cached is not None:
+        return ClientCredentials(username=adapter_session.username, md5_key=adapter_session.md5_key,
+                                 bearer_token=VerifiedBearer(cached, adapter_session.user_id))
     session_creds = ClientCredentials(
         username=adapter_session.username,
         md5_key=adapter_session.md5_key,
@@ -215,6 +221,7 @@ async def require_v2_credentials(
     official_bearer = await get_official_bearer(session_creds)
     if getattr(official_bearer, "user_id", None) != adapter_session.user_id:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Adapter session identity changed.")
+    await AdapterSessionStore.cache_reader_bearer(token, adapter_session, str(official_bearer))
     return ClientCredentials(
         username=adapter_session.username,
         md5_key=adapter_session.md5_key,

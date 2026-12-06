@@ -57,11 +57,21 @@ class RequestTimingMiddleware:
         values: dict[str, float] = {}
         timing_token = timings.set(values)
         status = 500
+        first_byte_ms: float | None = None
 
         async def timed_send(message: Message) -> None:
-            nonlocal status
+            nonlocal status, first_byte_ms
             if message["type"] == "http.response.start":
                 status = message["status"]
+                if status == 401:
+                    from grimmlink_adapter.state.adapter_sessions import AdapterSessionStore
+
+                    for name, value in scope.get("headers", []):
+                        if name.lower() == b"authorization" and value.lower().startswith(b"bearer "):
+                            await AdapterSessionStore.invalidate_reader_bearer(value[7:].decode("latin-1").strip())
+                            break
+            elif message["type"] == "http.response.body" and message.get("body") and first_byte_ms is None:
+                first_byte_ms = (time.monotonic() - start) * 1000
             await send(message)
 
         try:
@@ -72,9 +82,10 @@ class RequestTimingMiddleware:
             log = logger.info if elapsed >= settings.SLOW_REQUEST_MS else logger.debug
             log(
                 "Request timing method=%s route=%s status=%s total_ms=%.1f auth_ms=%.1f "
-                "auth_wait_ms=%.1f upstream_ms=%.1f db_ms=%.1f",
+                "auth_wait_ms=%.1f upstream_ms=%.1f db_ms=%.1f first_byte_ms=%.1f",
                 scope["method"], route, status, elapsed, values.get("auth", 0),
                 values.get("auth_wait", 0), values.get("upstream", 0), values.get("db", 0),
+                first_byte_ms if first_byte_ms is not None else -1.0,
             )
             timings.reset(timing_token)
             deadline.reset(end_token)

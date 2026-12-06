@@ -73,6 +73,11 @@ async def _resolve_user_identity(creds: ClientCredentials) -> tuple[str, str]:
 
     server = settings.GRIMMORY_BASE_URL.rstrip("/")
 
+    from grimmlink_adapter.services.request_auth import VerifiedBearer
+
+    if isinstance(creds.bearer_token, VerifiedBearer):
+        return server, str(creds.bearer_token.user_id)
+
     auth_service = AuthService()
     try:
         if creds.bearer_token and creds.username and creds.md5_key:
@@ -256,6 +261,13 @@ async def download_book(
     creds: ClientCredentials = Depends(require_client_credentials),
 ) -> StreamingResponse:
     """Stream an authenticated Official download after checking its response headers/body."""
+    return await _stream_book(book_id, creds)
+
+
+async def _stream_book(
+    book_id: int, creds: ClientCredentials, expected_file_id: int | None = None,
+) -> StreamingResponse:
+    """Stream a book after checking its current primary-file identity."""
     bearer = await get_official_bearer(creds)
     client = OfficialGrimmoryClient()
     try:
@@ -263,6 +275,27 @@ async def download_book(
         book = OfficialBookDTO.model_validate(book_data)
         if book.id != book_id or book.primaryFile is None:
             raise HTTPException(status_code=502, detail="Official book details have no primary file.")
+        if expected_file_id is not None:
+            if book.primaryFile.id != expected_file_id:
+                raise HTTPException(status_code=409, detail="Primary file changed since the shelf was read.")
+            from grimmlink_adapter.official.identity_lookup import (
+                GrimmoryIdentityLookup,
+                GrimmoryIdentityLookupError,
+            )
+
+            lookup = GrimmoryIdentityLookup()
+            if not lookup.enabled:
+                raise HTTPException(status_code=501, detail="Read-only hash lookup is not configured.")
+            try:
+                candidates = await lookup.lookup_file_id(expected_file_id)
+                matches = [row for row in candidates if row.book_id == book_id and row.current_hash]
+                if len(matches) != 1:
+                    raise HTTPException(status_code=409, detail="Primary file identity could not be verified.")
+                hash_matches = await lookup.lookup_current_hash(matches[0].current_hash)
+                if len(hash_matches) != 1 or hash_matches[0] != matches[0]:
+                    raise HTTPException(status_code=409, detail="Primary file hash is ambiguous or changed.")
+            except GrimmoryIdentityLookupError as exc:
+                raise HTTPException(status_code=502, detail="Read-only hash lookup failed.") from exc
         upstream = await client.download_book_stream(book_id, bearer)
         content_type = upstream.headers.get("content-type", "application/octet-stream").split(";", 1)[0].lower()
         if content_type in {"application/json", "text/html", "application/problem+json"}:

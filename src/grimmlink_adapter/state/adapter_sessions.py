@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import secrets
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -34,8 +35,39 @@ class AdapterSessionStore:
     """In-memory session store keyed by a one-way hash of the bearer token."""
 
     _sessions: dict[str, AdapterSession] = {}
+    _reader_bearers: dict[str, tuple[str, float]] = {}
     _lock = asyncio.Lock()
     DEFAULT_TTL_SECONDS = 8 * 60 * 60
+
+    @classmethod
+    async def get_reader_bearer(cls, token: str, session: AdapterSession) -> str | None:
+        key = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        async with cls._lock:
+            entry = cls._reader_bearers.get(key)
+            if cls._sessions.get(key) != session or session.expires_at <= datetime.now(UTC):
+                cls._reader_bearers.pop(key, None)
+                return None
+            if entry and entry[1] > time.monotonic():
+                return entry[0]
+            cls._reader_bearers.pop(key, None)
+            return None
+
+    @classmethod
+    async def cache_reader_bearer(cls, token: str, session: AdapterSession, bearer: str) -> None:
+        from grimmlink_adapter.official.auth import parse_jwt_expiry
+
+        expiry = parse_jwt_expiry(bearer)
+        ttl = min(60.0, max(0.0, expiry - time.time() - 60)) if expiry is not None else 60.0
+        key = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        async with cls._lock:
+            if ttl > 0 and cls._sessions.get(key) == session and session.expires_at > datetime.now(UTC):
+                cls._reader_bearers[key] = (bearer, time.monotonic() + ttl)
+
+    @classmethod
+    async def invalidate_reader_bearer(cls, token: str) -> None:
+        key = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        async with cls._lock:
+            cls._reader_bearers.pop(key, None)
 
     @classmethod
     async def create(
@@ -91,6 +123,7 @@ class AdapterSessionStore:
     async def revoke(cls, token: str) -> bool:
         key = hashlib.sha256(token.encode("utf-8")).hexdigest()
         async with cls._lock:
+            cls._reader_bearers.pop(key, None)
             return cls._sessions.pop(key, None) is not None
 
     @classmethod
@@ -99,3 +132,4 @@ class AdapterSessionStore:
         for key, session in list(cls._sessions.items()):
             if session.expires_at <= now:
                 del cls._sessions[key]
+                cls._reader_bearers.pop(key, None)
