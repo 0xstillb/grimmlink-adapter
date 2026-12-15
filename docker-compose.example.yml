@@ -12,6 +12,8 @@ services:
       - ADAPTER_HOST=0.0.0.0
       - ADAPTER_PORT=8085
       - GRIMMORY_BASE_URL=http://grimmory:6060
+      - READER_LAN_URL=${READER_LAN_URL:-}
+      - READER_TAILSCALE_URL=${READER_TAILSCALE_URL:-}
       # Required for first-time hash lookup on stock Grimmory unless the
       # Adapter already has a verified mapping. Use a dedicated SELECT-only DB
       # account; paste the generated values into Compose's .env.

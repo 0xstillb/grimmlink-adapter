@@ -594,6 +594,15 @@
       * { transition: none !important; animation: none !important; }
       html { scroll-behavior: auto; }
     }
+    .device-list { display:grid; gap:16px; grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr)); }
+    .device-list article { padding:22px; min-width:0; overflow-wrap:anywhere; }
+    .device-list h2 { font-size:20px; margin:12px 0 3px; }
+    .device-list dl { margin:18px 0 0; display:grid; grid-template-columns:auto 1fr; gap:10px; font-size:14px; }
+    .device-list dd { margin:0; text-align:right; }
+    .device-list dt { color:var(--muted); }
+    .device-list .next-action { margin:16px 0 0; }
+    #deviceSummary { margin:18px 0; }
+    @media(max-width:620px){nav{display:grid;grid-template-columns:1fr 1fr} .device-list dl{grid-template-columns:1fr}.device-list dd{text-align:left}}
   </style>
 </head>
 <body>
@@ -616,6 +625,7 @@
     <a href="#setup" data-page="setup" aria-current="page"><svg aria-hidden="true"><use href="#i-setup"/></svg>ตั้งค่า<span class="nav-number">01</span></a>
     <a href="#diagnostics" data-page="diagnostics"><svg aria-hidden="true"><use href="#i-pulse"/></svg>ตรวจสอบระบบ<span class="nav-number">02</span></a>
     <a href="#metadata" data-page="metadata"><svg aria-hidden="true"><use href="#i-file"/></svg>Metadata<span class="nav-number">03</span></a>
+    <a href="#devices" data-page="devices"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="5" y="2" width="14" height="20" rx="3"/><path d="M10 18h4"/></svg>อุปกรณ์<span class="nav-number">04</span></a>
   </nav>
   <div class="sidebar-bottom"><div class="reader-note"><strong>One library. Every reader.</strong>สำหรับ KOReader และ Readest</div><div class="connection"><span class="dot" id="sessionDot"></span><div><span id="sessionLabel">แท็บนี้ยังไม่ได้เข้าสู่ระบบ</span><small>GrimmLink Adapter · V2</small></div></div></div>
 </aside>
@@ -647,6 +657,29 @@
       <p class="eyebrow">KEEP THINGS RUNNING</p><h1 id="diagnosticsTitle" tabindex="-1">ตรวจสอบความพร้อมของระบบ</h1><p class="subtitle">ดูว่าอะไรพร้อมใช้งาน อะไรต้องแก้ และดาวน์โหลดรายงานเพื่อช่วยหาสาเหตุ</p>
       <div class="layout"><article class="card"><div class="card-header"><span class="icon-box"><svg aria-hidden="true"><use href="#i-pulse"/></svg></span><div><h2>System health</h2><p>ตรวจสอบแบบอ่านอย่างเดียว ไม่เปลี่ยนข้อมูลหนังสือ</p></div></div><div class="card-body"><div class="actions"><button class="primary" id="runDiagnostics">เริ่มตรวจสอบระบบ</button><button id="downloadDiagnostics" disabled>ดาวน์โหลดรายงาน</button></div><p id="diagnosticAuthHint" class="helper" style="margin-top:12px">กรุณา <a href="#loginPanel">เชื่อมต่อบัญชี</a> ก่อนตรวจสอบ</p><div id="diagnosticSummary" class="summary-bar" role="status"></div><div id="diagnosticChecks"><div class="empty"><span class="icon-box"><svg aria-hidden="true"><use href="#i-pulse"/></svg></span><strong>ยังไม่มีผลการตรวจสอบ</strong><p>เริ่มตรวจเพื่อดูสถานะ API, ฐานข้อมูล, โฟลเดอร์ และ mDNS</p></div></div></div></article>
       <aside class="aside-card"><p class="eyebrow">UNDERSTAND YOUR STATUS</p><h3>อ่านผลได้ง่าย ๆ</h3><p><span class="status ok">พร้อมใช้งาน</span> การตรวจสอบผ่าน</p><p><span class="status warning">ควรตรวจสอบ</span> มีค่าที่อาจต้องตั้งเพิ่ม</p><p><span class="status fail">พบปัญหา</span> ดูวิธีแก้ใต้รายการนั้น</p><div class="divider"></div><h3>ก่อนแชร์รายงาน</h3><p>รายงานไม่รวมรหัสผ่านหรือ token แต่อาจมี IP และ path ในเครื่อง ควรอ่านก่อนส่งให้ผู้อื่น</p><p class="helper">mDNS ที่ประกาศได้ ยังไม่ยืนยันว่าอุปกรณ์อื่นใน LAN เข้าถึงได้</p></aside></div>
+    </section>
+    <section id="devices" class="page" aria-labelledby="devicesTitle" hidden>
+      <p class="eyebrow">READER ACTIVITY</p>
+      <h1 id="devicesTitle" tabindex="-1">อุปกรณ์ที่ส่งตำแหน่งอ่าน</h1>
+      <p class="subtitle">ผลการส่งตำแหน่งผ่าน Adapter ของบัญชีนี้ แสดงตามเวลาที่เซิร์ฟเวอร์ได้รับคำขอ ข้อมูลนี้ไม่ได้บอกว่าเครื่องกำลังออนไลน์อยู่หรือไม่</p>
+      <div class="actions"><button class="primary" id="refreshDevices">โหลดข้อมูลล่าสุด</button><a href="#diagnostics">ตรวจสอบระบบ</a></div>
+      <article class="card"><div class="card-body">
+        <h2>เครื่องอ่านที่จับคู่</h2>
+        <p class="helper">เชื่อมบัญชีงานเบื้องหลังในหน้า Metadata ก่อน จากนั้นเปิด Settings → Connection → Pair Device บนเครื่องอ่าน ใช้ HTTPS หรือเครือข่ายส่วนตัวที่เชื่อถือได้</p>
+        <div id="readerGrants" class="device-list"></div>
+        <form id="readerPairForm">
+          <div id="readerProof" hidden>
+            <p>ยืนยันบัญชี Grimmory ก่อนสร้างรหัสหรือเพิกถอนสิทธิ์</p>
+            <label>บัญชี Grimmory <input id="readerUser" autocomplete="username"></label>
+            <label>รหัสผ่าน <input id="readerPassword" type="password" autocomplete="current-password"></label>
+          </div>
+          <div class="actions"><button class="primary" id="readerPair" type="submit">สร้างรหัสจับคู่</button>
+          <strong id="readerPin" role="status" style="font-size:1.35rem;letter-spacing:.15em"></strong></div>
+          <p class="helper" role="status" id="readerInfo"></p>
+        </form>
+      </div></article>
+      <p id="deviceSummary" role="status" class="helper">เชื่อมต่อบัญชีเพื่อดูอุปกรณ์</p>
+      <div id="deviceList" class="device-list"></div>
     </section>
     <section id="metadata" class="page" aria-labelledby="metadataTitle" hidden>
       <p class="eyebrow">MAKE YOUR LIBRARY FEEL RIGHT</p><h1 id="metadataTitle" tabindex="-1">อัปเดตข้อมูลหนังสือ</h1><p class="subtitle">นำข้อมูลจาก OPF หรือ sidecar เข้า Grimmory โดยตรวจดูการเปลี่ยนแปลงก่อนบันทึก</p>
@@ -693,7 +726,7 @@
   let sources = [], currentPreview = null, reviewedPayload = null, diagnosticReport = null;
   let selectionVersion = 0;
   const busy = new Set();
-  const names = { setup: "ตั้งค่า", diagnostics: "ตรวจสอบระบบ", metadata: "Metadata" };
+  const names = { setup: "ตั้งค่า", diagnostics: "ตรวจสอบระบบ", metadata: "Metadata", devices: "อุปกรณ์" };
   const statusNames = { ok: "พร้อมใช้งาน", ready: "ตรวจสอบผ่าน", warning: "ควรตรวจสอบ", needs_setup: "มีค่าที่ต้องตรวจสอบ", fail: "พบปัญหา", failed: "พบปัญหา", info: "ข้อมูลเพิ่มเติม" };
   const checkNames = { adapter: "GrimmLink Adapter", adapterDatabase: "ฐานข้อมูล Adapter", grimmoryApi: "Grimmory API", grimmoryIdentityDatabase: "ฐานข้อมูลจับคู่หนังสือ", metadataRoots: "โฟลเดอร์ Metadata", metadataWorker: "งาน Metadata เบื้องหลัง", sessionRuntime: "เซสชันหน้าเว็บ", mdns: "การค้นหาใน LAN · mDNS" };
   const say = (id, text, tone = "") => { $(id).textContent = text; $(id).dataset.tone = tone; };
@@ -714,6 +747,8 @@
     $("logout").hidden = autoSessionMode;
     $("logout").disabled = busy.has("logout") || metadataBusy || busy.has("runDiagnostics");
     $("runDiagnostics").disabled = !online || busy.has("runDiagnostics") || busy.has("logout");
+    $("readerPair").disabled = !online || busy.has("readerPair");
+    $("refreshDevices").disabled = !online || busy.has("refreshDevices") || busy.has("logout");
     $("downloadDiagnostics").disabled = !diagnosticReport || busy.has("runDiagnostics");
     $("scan").disabled = !online || !currentLibrary()?.policy?.mappings?.every(mapping => mapping.localSubpath) || metadataBusy || busy.has("logout");
     $("source").disabled = !online || !sources.length || metadataBusy;
@@ -737,7 +772,10 @@
     $("diff").replaceChildren(); $("previewEmpty").hidden = false; say("message", ""); syncControls();
   };
   const clearSession = () => {
+    $("readerPin").textContent = $("readerPassword").value = $("readerInfo").textContent = "";
+    $("readerGrants").replaceChildren();
     sessionToken = null; try { sessionStorage.removeItem(tokenKey); } catch (_) {}
+    $("deviceList").replaceChildren(); say("deviceSummary", "เชื่อมต่อบัญชีเพื่อดูอุปกรณ์");
     autoSessionMode = false;
     sources = []; diagnosticReport = null; invalidatePreview();
     $("source").replaceChildren(new Option("สแกนเพื่อเลือกไฟล์", ""));
@@ -791,6 +829,7 @@
     const hash = location.hash.slice(1);
     if (hash === "main") { $("main").focus(); return; }
     const page = Object.hasOwn(names, hash) ? hash : "setup";
+    if (focus && page === "devices" && sessionToken) refreshDevices();
     document.querySelectorAll(".page").forEach(element => { element.hidden = element.id !== page; });
     document.querySelectorAll("nav [data-page]").forEach(link => { if (link.dataset.page === page) link.setAttribute("aria-current", "page"); else link.removeAttribute("aria-current"); });
     $("breadcrumb").textContent = names[page]; document.title = `${names[page]} · GrimmLink`;
@@ -1263,9 +1302,100 @@
       refreshActivity(true).catch(error => say("automationMessage", error.message, "error"));
     }
   }, 5000);
+  let pinExpiry;
+  const readerProof = () => {
+    if ($("readerProof").hidden) return null;
+    const proof = {username:$("readerUser").value.trim(),password:$("readerPassword").value};
+    if (!proof.username || !proof.password) {
+      (!proof.username ? $("readerUser") : $("readerPassword")).focus();
+      throw new Error("กรอกชื่อบัญชีและรหัสผ่าน Grimmory เพื่อยืนยันสิทธิ์");
+    }
+    $("readerPassword").value = "";
+    return proof;
+  };
+  const loadReaders = async () => {
+    const list = $("readerGrants");
+    list.replaceChildren();
+    try {
+      const data = await request("/local/readers", {headers:headers(),cache:"no-store"});
+      if (!sessionToken) return;
+      $("readerProof").hidden = !data.confirmLogin;
+      for (const d of data.devices) {
+        const row = node("article","","card");
+        const remove = node("button","เพิกถอนสิทธิ์");
+        remove.type = "button";
+        remove.onclick = async () => {
+          if (!confirm("เพิกถอนสิทธิ์ " + d.name + " และยกเลิกงานที่รอส่งบน Adapter " + d.pending + " รายการ?")) return;
+          try {
+            await request("/local/readers/" + encodeURIComponent(d.id), {method:"DELETE",headers:headers(),body:JSON.stringify(readerProof())});
+            await loadReaders();
+          } catch (e) { say("readerInfo",e.message,"error"); }
+        };
+        const state = {online:"ออนไลน์",offline:"ออฟไลน์",reconnect:"ต้องเชื่อมบัญชีใหม่",unknown:"รอตรวจสอบ"};
+        const last = d.inventoryAt ? new Date(d.inventoryAt*1000).toLocaleString("th-TH") : "ยังไม่ตรวจ";
+        row.append(node("h2",d.name),
+          node("p","เชื่อมต่อล่าสุด " + new Date(d.lastSeen*1000).toLocaleString("th-TH") + " · รอส่ง " + d.pending),
+          node("p","Grimmory " + (state[data.upstream?.state] || state.unknown) + " · ล้มเหลว " + (d.failed||0) + " · ขัดแย้ง " + (d.conflicts||0)),
+          node("p","ตรวจ " + (d.shelves||0) + " ชั้น · " + last), remove);
+        list.append(row);
+      }
+      if (!data.devices.length) list.append(node("p","ยังไม่ได้จับคู่เครื่องอ่าน","helper"));
+    } catch(e) { say("readerInfo",e.message,"error"); }
+  };
+  $("readerPairForm").onsubmit = event => {
+    event.preventDefault();
+    work("readerPair","กำลังสร้าง…",async () => {
+      $("readerPin").textContent = "";
+      try {
+        const proof = readerProof();
+        const pin = await request("/local/readers/pair",{method:"POST",headers:headers(),body:JSON.stringify(proof)});
+        if (!sessionToken) return;
+        $("readerPin").textContent = pin.code;
+        say("readerInfo","ใช้ได้ครั้งเดียวภายใน 5 นาที · การสร้างรหัสใหม่จะยกเลิกรหัสเดิม");
+        clearTimeout(pinExpiry);
+        pinExpiry = setTimeout(() => { $("readerPin").textContent = ""; say("readerInfo","รหัสหมดอายุแล้ว"); },300000);
+      } catch(e) { say("readerInfo",e.message,"error"); }
+    });
+  };
+  const refreshDevices = () => work("refreshDevices", "กำลังโหลด…", async () => {
+    void loadReaders();
+    const list = $("deviceList");
+    list.replaceChildren();
+    say("deviceSummary", "กำลังตรวจสอบผลการซิงก์ล่าสุด…");
+    const when = seconds => seconds ? new Date(seconds * 1000).toLocaleString("th-TH", {dateStyle:"medium", timeStyle:"medium"}) : "ยังไม่เคยสำเร็จ";
+    const states = {
+      synced: ["ซิงก์สำเร็จ", "ok", ""],
+      conflict: ["รอเลือกตำแหน่ง", "warning", "เปิดเล่มที่มีปัญหาแล้วเลือก Sync Reading Progress ใน GrimmLink เพื่อตรวจตำแหน่งทั้งสองฝั่ง"],
+      partial: ["ซิงก์ได้บางส่วน", "warning", "ตรวจตำแหน่งบนเครื่องอ่านและใน Grimmory ก่อนลองใหม่"],
+      failed: ["ส่งไม่สำเร็จ", "failed", "ตรวจการเชื่อมต่อและเปิดดูรายละเอียดบนเครื่องอ่าน"]
+    };
+    try {
+      const data = await request("/local/devices", { headers: headers(), cache: "no-store" });
+      if (!sessionToken) return;
+      if (!Array.isArray(data?.devices)) throw new Error("ข้อมูลอุปกรณ์ไม่ครบ");
+      const issues = data.devices.filter(d => d.outcome !== "synced").length;
+      say("deviceSummary", data.devices.length
+        ? "ทั้งหมด " + data.devices.length + " เครื่อง · ต้องตรวจสอบ " + issues + " เครื่อง · อัปเดต " + new Date().toLocaleTimeString("th-TH")
+        : "ยังไม่พบอุปกรณ์ เมื่อเครื่องอ่านส่งตำแหน่งครั้งแรกหลังอัปเกรด ข้อมูลจะแสดงที่นี่");
+      for (const d of data.devices) {
+        const [label, tone, action] = states[d.outcome] || states.failed;
+        const card = node("article", "", "card");
+        card.append(node("span", label + (d.errorCode ? " · HTTP " + d.errorCode : ""), "status " + tone),
+          node("h2", d.name), node("span", d.source === "readest" ? "Readest" : "KOReader", "helper"));
+        const times = node("dl");
+        times.append(node("dt", "ส่งครั้งล่าสุด"), node("dd", when(d.lastAttempt)), node("dt", "สำเร็จล่าสุด"), node("dd", when(d.lastSuccess)));
+        card.append(times);
+        if (action) card.append(node("p", action, "next-action"));
+        list.append(card);
+      }
+    } catch (error) { say("deviceSummary", error.message, "error"); }
+  });
+  $("refreshDevices").onclick = refreshDevices;
   $("fileNotice").hidden = !isPreviewMode;
   $("environment").textContent = isPreviewMode ? "UI PREVIEW" : (location.hostname === "localhost" || location.hostname === "127.0.0.1" ? "LOCAL WORKSPACE" : "LAN WORKSPACE");
-  showPage(); syncControls(); loadFirstSyncStatus(); initializeSession();
+  showPage(); syncControls(); loadFirstSyncStatus(); initializeSession().then(() => {
+    if (location.hash === "#devices" && sessionToken) refreshDevices();
+  });
 })();
 </script>
 </body>

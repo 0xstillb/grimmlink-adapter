@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import math
 from datetime import UTC, datetime
@@ -239,6 +240,20 @@ def snapshot_to_grimmlink(snapshot: ProgressSnapshot) -> KoreaderProgressPayload
         device_id=snapshot.device_id,
         source=snapshot.source,
     )
+
+
+def progress_revision(
+    book_hash: str, book: KoreaderProgressPayload | None, native: ProgressSnapshot | None,
+) -> str:
+    """Compare both sources, including locator changes within the same second."""
+    values = [
+        book_hash,
+        [book.updatedAt, book.currentPage, book.progress, book.cfi, book.xpointer,
+         book.percentage, book.bookFileId] if book else None,
+        [native.timestamp_epoch, native.native_location, native.current_page,
+         native.display_percent, native.cfi] if native else None,
+    ]
+    return hashlib.sha256(json.dumps(values, default=str).encode()).hexdigest()
 
 
 class ProgressService:
@@ -514,10 +529,13 @@ class ProgressService:
 
     async def update_progress(
         self, progress: KoreaderProgressPayload, creds: ClientCredentials | None = None,
+        *, expected_revision: str | None = None,
     ) -> dict[str, Any]:
         assert creds is not None
         snapshot = snapshot_from_grimmlink(progress)
         md5_identity_required = not creds.bearer_token
+        if expected_revision and (md5_identity_required or snapshot.force):
+            raise HTTPException(422, "Guarded writes require a linked account and cannot be forced.")
         md5_current: ProgressSnapshot | None = None
         username: str | None = None
         md5_key: str | None = None
@@ -662,6 +680,25 @@ class ProgressService:
                     current_book = None
                 else:
                     raise self._upstream_error(exc) from exc
+            if expected_revision:
+                native = None
+                if creds.username and creds.md5_key:
+                    try:
+                        native = snapshot_from_official(
+                            await self.get_native_progress(snapshot.book_hash, creds), snapshot.book_hash,
+                        )
+                    except HTTPException as exc:
+                        if exc.status_code != 404:
+                            raise
+                book = snapshot_to_grimmlink(current_book) if current_book and (
+                    current_book.display_percent is not None or current_book.native_location is not None
+                ) else None
+                if progress_revision(snapshot.book_hash, book, native) != expected_revision:
+                    return {
+                        "status": "conflict", "updated": False, "conflictDetected": True,
+                        "conflictReason": "position_changed",
+                        "message": "Progress changed since the last pull. Review both positions again.",
+                    }
             conflict = self._timestamp_conflict(snapshot, current_book)
             if conflict is not None:
                 return conflict
@@ -865,6 +902,7 @@ class ProgressService:
             "status": "conflict",
             "updated": False,
             "conflictDetected": True,
+            "conflictReason": "position_changed",
             "expectedUpdatedAt": current_epoch,
             "message": "Remote progress is newer; retry with force=true to overwrite it.",
         }

@@ -11,6 +11,7 @@ from typing import Any
 
 # Regular expressions targeting sensitive patterns in text/JSON
 SENSITIVE_PATTERNS = [
+    (re.compile(r"\bglr_[A-Za-z0-9_-]{32,}"), "[REDACTED]"),
     # Authorization header (Bearer / Basic)
     (re.compile(r"(Authorization\s*[:=]\s*(?:Bearer|Basic)\s+)[^\s,'\"]+", re.IGNORECASE), r"\1[REDACTED]"),
     # GrimmLink MD5 key header
@@ -18,7 +19,7 @@ SENSITIVE_PATTERNS = [
     # JSON password, token fields (snake_case and camelCase)
     (
         re.compile(
-            r'("(?:password|access_token|accessToken|refresh_token|refreshToken|token|secret|key|md5_key|x-auth-key)"\s*:\s*")[^"]+(")',
+            r'("(?:password|device_token|deviceToken|access_token|accessToken|refresh_token|refreshToken|token|secret|key|md5_key|x-auth-key)"\s*:\s*")[^"]+(")',
             re.IGNORECASE,
         ),
         r'\1[REDACTED]\2',
@@ -26,7 +27,7 @@ SENSITIVE_PATTERNS = [
     # Key-value pairs in query strings or strings (e.g. password=xyz)
     (
         re.compile(
-            r"((?:password|access_token|accessToken|refresh_token|refreshToken|token|secret|key|x-auth-key|x_auth_key)\s*=\s*)[^\s&,'\"]+",
+            r"((?:password|device_token|deviceToken|access_token|accessToken|refresh_token|refreshToken|token|secret|key|x-auth-key|x_auth_key)\s*=\s*)[^\s&,'\"]+",
             re.IGNORECASE,
         ),
         r"\1[REDACTED]",

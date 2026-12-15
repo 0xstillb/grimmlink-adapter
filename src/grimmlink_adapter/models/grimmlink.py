@@ -56,6 +56,7 @@ class GrimmlinkBookSummary(BaseModel):
     seriesNumber: float | None = None
     language: str | None = None
     primaryContentSupported: bool | None = None
+    fileRevision: str | None = None
 
 
 class GrimmlinkShelfSummary(BaseModel):

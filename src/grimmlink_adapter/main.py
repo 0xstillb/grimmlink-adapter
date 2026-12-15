@@ -17,6 +17,7 @@ from grimmlink_adapter.performance import RequestTimingMiddleware
 from grimmlink_adapter.security.masking import mask_secret, setup_secure_logging
 from grimmlink_adapter.services.mdns import MDNSAdvertiser
 from grimmlink_adapter.services.metadata_automation import metadata_automation
+from grimmlink_adapter.services.reader_worker import workers
 from grimmlink_adapter.state.linked_accounts import LinkedAccountStore
 from grimmlink_adapter.state.migrations import apply_migrations
 
@@ -48,7 +49,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     try:
         await start_runtime()
         await metadata_automation.start()
-        yield
+        async with workers():
+            yield
     finally:
         try:
             await metadata_automation.stop()

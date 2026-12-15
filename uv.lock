@@ -305,7 +305,7 @@ wheels = [
 
 [[package]]
 name = "grimmlink-adapter"
-version = "0.1.23"
+version = "1.0.0"
 source = { editable = "." }
 dependencies = [
     { name = "aiomysql" },

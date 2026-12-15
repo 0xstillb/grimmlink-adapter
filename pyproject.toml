@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "grimmlink-adapter"
-version = "0.1.23"
+version = "1.0.0"
 description = "Standalone adapter bridging KOReader GrimmLink to stock Official Grimmory"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -36,6 +36,7 @@ dev = [
 packages = ["src/grimmlink_adapter"]
 
 [tool.hatch.build.targets.wheel.force-include]
+"migrations" = "grimmlink_adapter/migrations"
 "src/grimmlink_adapter/static/metadata.html" = "grimmlink_adapter/static/metadata.html"
 
 [tool.ruff]

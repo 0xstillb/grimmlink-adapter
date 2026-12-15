@@ -3,9 +3,11 @@
 import hashlib
 import json
 import logging
+import time
 import uuid
 from collections.abc import Iterable
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +34,7 @@ from grimmlink_adapter.security.auth_extractor import ClientCredentials
 from grimmlink_adapter.services.request_auth import get_official_bearer
 from grimmlink_adapter.state.cache import ManagedFileCache, ShelfOwnershipCache
 from grimmlink_adapter.state.outbox import IdempotencyManager, OutboxManager
+from grimmlink_adapter.state.shelf_revisions import compare_shelf
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +68,15 @@ def _file_extension(filename: str | None) -> str | None:
     return filename[dot + 1:].lower() if 0 <= dot < len(filename) - 1 else None
 
 
+def _file_revision(raw: Any) -> str | None:
+    if isinstance(raw,dict):
+        for name in ("currentHash","fileHash","primaryFileHash","fileModifiedTime","lastModifiedTime"):
+            value = raw.get(name)
+            if value and isinstance(value,(str,int)):
+                return hashlib.sha256(str(value).encode()).hexdigest()
+    return None
+
+
 def _normalize_book(value: dict[str, Any], shelf_type: str) -> GrimmlinkBookSummary:
     if shelf_type == "magic":
         try:
@@ -78,6 +90,7 @@ def _normalize_book(value: dict[str, Any], shelf_type: str) -> GrimmlinkBookSumm
         return GrimmlinkBookSummary(
             bookId=app_book.id,
             bookFileId=app_book.primaryFileId,
+            fileRevision=_file_revision(value),
             title=app_book.title,
             author=", ".join(app_book.authors) if app_book.authors else None,
             fileName=app_book.primaryFileName,
@@ -120,6 +133,7 @@ def _normalize_book(value: dict[str, Any], shelf_type: str) -> GrimmlinkBookSumm
     return GrimmlinkBookSummary(
         bookId=book.id,
         bookFileId=primary.id if primary else None,
+        fileRevision=_file_revision(value.get("primaryFile")),
         title=book.title or metadata.get("title"),
         author=author,
         fileName=filename,
@@ -151,6 +165,13 @@ def _upstream_error(exc: OfficialBadResponseError, message: str) -> HTTPExceptio
     return HTTPException(status_code=code, detail=message)
 
 
+@dataclass(frozen=True)
+class _ShelfSnapshot:
+    scope: tuple[str, str, int, str]
+    expires: float
+    books: list[GrimmlinkBookSummary]
+
+
 class ShelfService:
     """Manages shelf aggregation and book removals with multi-shelf safety."""
 
@@ -162,6 +183,7 @@ class ShelfService:
         managed_file_root: Path | None = None,
     ) -> None:
         self.official_client = official_client or OfficialGrimmoryClient()
+        self._snapshots: dict[str, _ShelfSnapshot] = {}
         self.cleanup_policy = settings.SHELF_CLEANUP_ENABLED if cleanup_policy is None else cleanup_policy
         self.managed_file_root = managed_file_root or (
             Path(settings.SHELF_MANAGED_FILE_ROOT).resolve()
@@ -198,12 +220,14 @@ class ShelfService:
                     ))
             if normalized_type in (None, "magic"):
                 for item in await self.official_client.get_magic_shelves(bearer):
+                    if not isinstance(item, dict):
+                        raise OfficialBadResponseError("Invalid magic shelf")
                     public = item.get("publicShelf", item.get("public"))
                     result.append(GrimmlinkShelfSummary(
                         id=_required_int(item, "id"), name=_required_str(item, "name"), type="magic",
                         visibility=item.get("visibility") or ("public" if public is True else "personal"),
                         bookCount=_optional_int(item.get("bookCount"), 0),
-                        description=item.get("description") or item.get("rule"),
+                        description=next((item[k] for k in ("description", "rule") if isinstance(item.get(k), str)), None),
                     ))
         except OfficialAuthError as exc:
             raise HTTPException(status_code=401, detail="Upstream authentication failed.") from exc
@@ -224,12 +248,29 @@ class ShelfService:
         offset: int | None = None,
         cursor: str | None = None,
     ) -> list[GrimmlinkBookSummary]:
-        """Read a complete shelf snapshot before applying legacy pagination."""
+        request_creds = creds or ClientCredentials()
+        normalized = await self._load_shelf(shelf_type, shelf_id, request_creds)
+        start = 0
+        if cursor and cursor.strip():
+            with suppress(ValueError):
+                cursor_book_id = int(cursor.strip())
+                for index, book in enumerate(normalized):
+                    if book.bookId == cursor_book_id:
+                        start = index + 1
+                        break
+        if offset is not None and offset >= 0:
+            start = offset
+        page_limit = min(limit, 100) if limit is not None and limit > 0 else 100
+        return normalized[start:start + page_limit]
+
+    async def _load_shelf(
+        self, shelf_type: str, shelf_id: int, request_creds: ClientCredentials,
+        *, verified_bearer: str | None = None, strict: bool = False,
+    ) -> list[GrimmlinkBookSummary]:
         normalized_type = shelf_type.lower()
         if normalized_type not in ("regular", "magic"):
             raise HTTPException(status_code=400, detail="Shelf type must be regular or magic.")
-        request_creds = creds or ClientCredentials()
-        bearer = await get_official_bearer(request_creds)
+        bearer = verified_bearer or await get_official_bearer(request_creds)
         owner_key = self._owner_key(request_creds, bearer)
         try:
             if normalized_type == "regular":
@@ -250,26 +291,69 @@ class ShelfService:
             raise HTTPException(
                 status_code=502, detail="Shelf books are unavailable or malformed."
             ) from exc
+        if strict and len({book.bookId for book in normalized}) != len(books):
+            raise HTTPException(status_code=502, detail="Duplicate book in upstream shelf.")
         # Only complete upstream reads update the ownership cache. Pagination is
         # applied after this point and therefore cannot hide a referenced book.
         await ShelfOwnershipCache.replace_shelf_ownership(
             [book.bookId for book in normalized], shelf_id, normalized_type, owner_key,
         )
-        start = 0
-        if cursor and cursor.strip():
-            try:
-                cursor_book_id = int(cursor.strip())
-            except ValueError:
-                pass
-            else:
-                for index, book in enumerate(normalized):
-                    if book.bookId == cursor_book_id:
-                        start = index + 1
-                        break
-        if offset is not None and offset >= 0:
-            start = offset
-        page_limit = min(limit, 100) if limit is not None and limit > 0 else 100
-        return normalized[start:start + page_limit]
+        return normalized
+
+    async def snapshot_page(
+        self, shelf_id: int, creds: ClientCredentials, token: str, offset: int, limit: int,
+        *, kind: str = "regular", changes: dict[str, object] | None = None, since: str | None = None,
+    ) -> tuple[str, int, list[GrimmlinkBookSummary]]:
+        """A single immutable read per sync. Tokens never authorize access."""
+        bearer = await get_official_bearer(creds)
+        scope = (settings.GRIMMORY_BASE_URL, self._owner_key(creds, bearer), shelf_id, kind)
+        now = time.monotonic()
+        for key, entry in list(self._snapshots.items()):
+            if entry.expires <= now:
+                del self._snapshots[key]
+        if token == "start":
+            if offset:
+                raise HTTPException(400, "Start the shelf snapshot at offset zero.")
+            if changes is not None and not any(s.id == shelf_id for s in await self.list_shelves(kind, creds)):
+                raise HTTPException(403, "Shelf access is no longer available.")
+            books = await self._load_shelf(kind, shelf_id, creds, verified_bearer=bearer, strict=True)
+            token = uuid.uuid4().hex
+            if changes is not None and len(books) <= 50000:
+                if any(b.bookId <= 0 or not b.bookFileId or b.bookFileId <= 0 for b in books):
+                    raise HTTPException(502, "Missing shelf file identity.")
+                if settings.GRIMMORY_DB_ENABLED:
+                    books = [b.model_copy(update={"primaryContentSupported": True}) for b in books]
+                changes.update(await compare_shelf(scope, books, since, limit))
+                if changes["mode"] == "delta":
+                    return token, len(books), []
+            if len(books) > limit:
+                if len(books) > 50000:
+                    raise HTTPException(413, "Shelf exceeds the snapshot capacity.")
+                while len(self._snapshots) >= 32 or sum(
+                    len(s.books) for s in self._snapshots.values()
+                ) + len(books) > 50000:
+                    del self._snapshots[next(iter(self._snapshots))]
+                self._snapshots[token] = _ShelfSnapshot(scope, time.monotonic() + 180, books)
+        else:
+            cached = self._snapshots.get(token)
+            if cached is None or cached.scope != scope:
+                raise HTTPException(410, "Shelf snapshot unavailable. Restart the sync.")
+            # A public shelf may have become private since the first page.
+            accessible = await self.list_shelves(kind, creds)
+            if not any(s.id == shelf_id for s in accessible):
+                self._snapshots.pop(token, None)
+                raise HTTPException(403, "Shelf access is no longer available.")
+            if self._snapshots.get(token) is not cached or cached.expires <= time.monotonic():
+                raise HTTPException(410, "Shelf snapshot expired. Restart the sync.")
+            books = cached.books
+            if offset >= len(books):
+                raise HTTPException(400, "Offset is outside the shelf snapshot.")
+        return token, len(books), books[offset:offset + limit]
+
+    def invalidate_snapshots(self, shelf_id: int) -> None:
+        for key, entry in list(self._snapshots.items()):
+            if entry.scope[2] == shelf_id:
+                del self._snapshots[key]
 
     async def _get_all_magic_books(self, shelf_id: int, bearer: str) -> list[dict[str, Any]]:
         first = await self._scan_magic_books(shelf_id, bearer)

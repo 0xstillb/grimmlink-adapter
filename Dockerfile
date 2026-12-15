@@ -12,6 +12,7 @@ RUN pip install --no-cache-dir hatchling
 # Copy packaging manifests and install package wheels
 COPY pyproject.toml README.md /build/
 COPY src/ /build/src/
+COPY migrations/ /build/migrations/
 
 RUN pip wheel --no-deps --no-cache-dir --wheel-dir /build/wheels .
 

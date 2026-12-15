@@ -121,6 +121,7 @@ class ClientCredentials:
     username: str | None = None
     md5_key: str | None = None
     bearer_token: str | None = None
+    paired: bool = False
 
     @property
     def is_authenticated(self) -> bool:
@@ -177,12 +178,36 @@ async def get_adapter_session(
     return token, session
 
 
+async def reader_session(
+    request: Request, authorization: str | None = Header(None, alias="Authorization"),
+) -> tuple[str, AdapterSession]:
+    if authorization and authorization[:7].lower() == "bearer " and authorization[7:].strip().startswith("glr_"):
+        from datetime import UTC, datetime
+
+        from grimmlink_adapter.state.devices import resolve
+
+        path = request.url.path
+        if ("/local/" in path or "/api/grimmlink/v2/" not in path
+                or ("/books/" in path and path.rstrip("/").endswith("/metadata"))):
+            raise HTTPException(403, "Reader credentials are restricted to reader routes.")
+        token = authorization[7:].strip()
+        row = await resolve(token)
+        if row["blocked_reason"]:
+            raise HTTPException(503, "Reconnect the background account.")
+        return token, AdapterSession(f"reader-{row['owner']}", None, row["owner"], datetime.max.replace(tzinfo=UTC),
+                                     scope="device")
+    return await get_adapter_session(authorization)
+
+
 async def require_client_credentials(
+    request: Request,
     x_auth_user: str | None = Header(None, alias="x-auth-user"),
     x_auth_key: str | None = Header(None, alias="x-auth-key"),
     authorization: str | None = Header(None, alias="Authorization"),
 ) -> ClientCredentials:
     """Dependency that raises 401 Unauthorized if no credentials are provided."""
+    if authorization and authorization[7:].strip().startswith("glr_"):
+        return await require_v2_credentials(request, await reader_session(request, authorization))
     creds = await get_client_credentials(
         x_auth_user=x_auth_user,
         x_auth_key=x_auth_key,
@@ -198,10 +223,13 @@ async def require_client_credentials(
 
 async def require_v2_credentials(
     request: Request,
-    session: tuple[str, AdapterSession] = Depends(get_adapter_session),
+    session: tuple[str, AdapterSession] = Depends(reader_session),
 ) -> ClientCredentials:
     """Require an Adapter-issued session and resolve its linked Grimmory bearer."""
     token, adapter_session = session
+    if adapter_session.scope == "device":
+        from grimmlink_adapter.services.reader_worker import credentials
+        return await credentials(adapter_session.user_id)
     if adapter_session.scope == "metadata_ui" and not request.url.path.startswith("/api/grimmlink/v2/local/"):
         raise HTTPException(status_code=403, detail="Metadata UI session cannot access reader API routes.")
     if adapter_session.official_access_token:

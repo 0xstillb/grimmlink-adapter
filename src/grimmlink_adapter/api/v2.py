@@ -1,9 +1,11 @@
 """Versioned v2 routes and aliases for the GrimmLink client contract."""
 
+import asyncio
 import json
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
+from weakref import WeakValueDictionary
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from fastapi.responses import FileResponse, StreamingResponse
@@ -44,6 +46,7 @@ from grimmlink_adapter.security.auth_extractor import (
     require_v2_credentials,
 )
 from grimmlink_adapter.security.metadata_vault import metadata_cipher
+from grimmlink_adapter.services.continue_reading import continue_reading_page
 from grimmlink_adapter.services.diagnostics import collect_diagnostics
 from grimmlink_adapter.services.metadata_automation import (
     MetadataBlocked,
@@ -62,10 +65,15 @@ from grimmlink_adapter.services.opf_ingestion import (
     OPFSourceMutationError,
     OPFSourceMutationProtectionError,
 )
-from grimmlink_adapter.services.progress_service import ProgressService, snapshot_from_official
+from grimmlink_adapter.services.progress_service import (
+    ProgressService,
+    progress_revision,
+    snapshot_from_official,
+)
 from grimmlink_adapter.services.prose_converter import prose_converter
 from grimmlink_adapter.services.request_auth import get_official_bearer
 from grimmlink_adapter.services.shelf_service import ShelfService
+from grimmlink_adapter.state import reader_activity
 from grimmlink_adapter.state.adapter_sessions import AdapterSession, AdapterSessionStore
 from grimmlink_adapter.state.cache import ProgressStateCache
 from grimmlink_adapter.state.metadata_automation import MetadataAutomationStore
@@ -73,6 +81,7 @@ from grimmlink_adapter.state.metadata_automation import MetadataAutomationStore
 router = APIRouter(tags=["GrimmLink v2"])
 _progress_service = ProgressService()
 _shelf_service = ShelfService()
+_progress_writes: WeakValueDictionary[tuple[int, str], asyncio.Lock] = WeakValueDictionary()
 
 
 async def _issue_session(username: str, md5_key: str) -> V2SessionResponse:
@@ -119,7 +128,7 @@ async def create_local_ui_session(request: V2LocalPasswordLogin) -> V2SessionRes
         raise HTTPException(status_code=502, detail="Grimmory account identity is unavailable.")
     username = str(profile.get("username") or request.username)
     token, session = await AdapterSessionStore.create_official(
-        username, user_id, login.token, login.refreshToken, scope="metadata_ui",
+        username, user_id, login.token, login.refreshToken, scope="metadata_ui", interactive=True,
     )
     return V2SessionResponse(
         accessToken=token, expiresAt=session.expires_at, username=username, userId=user_id,
@@ -264,6 +273,35 @@ async def list_regular_shelves_v2(
     return await _shelf_service.list_shelves("regular", creds)
 
 
+@router.get("/magic-shelves")
+async def list_magic_shelves_v2(
+    response: Response, creds: ClientCredentials = Depends(require_v2_credentials),
+) -> list[GrimmlinkShelfSummary]:
+    response.headers["Cache-Control"] = "no-store"
+    return await _shelf_service.list_shelves("magic", creds)
+
+
+@router.get("/shelf-sync/{kind}/{shelf_id}")
+async def shelf_changes(
+    kind: Literal["regular", "magic"], shelf_id: int, response: Response,
+    since: str | None = Query(None, pattern="^[0-9a-f]{64}$"),
+    snapshot: str = Query("start", pattern="^(start|[0-9a-f]{32})$"),
+    offset: int = Query(0, ge=0),
+    creds: ClientCredentials = Depends(require_v2_credentials),
+) -> dict[str, object]:
+    response.headers["Cache-Control"] = "no-store"
+    if shelf_id <= 0 or (snapshot != "start" and (not offset or since)):
+        raise HTTPException(400, "Invalid shelf change request.")
+    changes: dict[str, object] = {"mode": "full", "shelfId": shelf_id, "shelfType": kind}
+    token, total, books = await _shelf_service.snapshot_page(
+        shelf_id, creds, snapshot, offset, 100, kind=kind, changes=changes, since=since,
+    )
+    changes["total"] = total
+    if changes["mode"] == "full":
+        changes.update(snapshotId=token, offset=offset, items=books)
+    return changes
+
+
 @router.get("/shelves/{shelf_id}/items")
 async def list_shelf_items(
     shelf_id: int,
@@ -271,10 +309,20 @@ async def list_shelf_items(
     offset: int | None = Query(None, ge=0),
     cursor: str | None = Query(None),
     creds: ClientCredentials = Depends(require_v2_credentials),
-) -> list[GrimmlinkBookSummary]:
-    books = await _shelf_service.list_shelf_books("regular", shelf_id, creds, limit, offset, cursor)
+    snapshot: str | None = None,
+) -> list[GrimmlinkBookSummary] | dict[str, object]:
+    if snapshot is not None:
+        if cursor is not None:
+            raise HTTPException(400, "Snapshot pages use offsets, not a legacy cursor.")
+        token, total, books = await _shelf_service.snapshot_page(
+            shelf_id, creds, snapshot, offset or 0, min(limit or 100, 100),
+        )
+    else:
+        books = await _shelf_service.list_shelf_books("regular", shelf_id, creds, limit, offset, cursor)
     if settings.GRIMMORY_DB_ENABLED:
-        return [book.model_copy(update={"primaryContentSupported": True}) for book in books]
+        books = [book.model_copy(update={"primaryContentSupported": True}) for book in books]
+    if snapshot is not None:
+        return {"snapshotId": token, "total": total, "offset": offset or 0, "items": books}
     return books
 
 
@@ -284,7 +332,9 @@ async def add_shelf_item(
     book_id: int,
     creds: ClientCredentials = Depends(require_v2_credentials),
 ) -> dict[str, object]:
-    return await _shelf_service.add_book_to_shelf("regular", shelf_id, book_id, creds)
+    result = await _shelf_service.add_book_to_shelf("regular", shelf_id, book_id, creds)
+    _shelf_service.invalidate_snapshots(shelf_id)
+    return result
 
 
 @router.delete("/shelves/{shelf_id}/items/{book_id}")
@@ -294,6 +344,7 @@ async def remove_shelf_item(
     creds: ClientCredentials = Depends(require_v2_credentials),
 ) -> object:
     result = await _shelf_service.remove_book_from_shelf("regular", shelf_id, book_id, creds)
+    _shelf_service.invalidate_snapshots(shelf_id)
     return result.model_dump()
 
 
@@ -419,6 +470,8 @@ async def get_v2_progress(
     return {
         "status": "ok",
         "bookHash": book_hash,
+        "revision": progress_revision(book_hash, progress, native_snapshot),
+        "bookUpdatedAt": book_time,
         "fraction": (percentage or 0.0) / 100.0,
         "updatedAt": updated_at,
         "position": position.model_dump(exclude_none=True),
@@ -441,11 +494,42 @@ def _progress_time(value: str | datetime | None) -> int | None:
     return None
 
 
+@router.get("/progress/{book_hash}/history")
+async def progress_history(
+    book_hash: str, response: Response, creds: ClientCredentials = Depends(require_v2_credentials),
+) -> dict[str, Any]:
+    bearer = await get_official_bearer(creds)
+    response.headers["Cache-Control"] = "no-store"
+    return {"bookHash": book_hash, "items": await reader_activity.history(server_key(), bearer.user_id, book_hash)}
+
+
+@router.get("/local/devices")
+async def reader_devices(
+    response: Response, creds: ClientCredentials = Depends(require_v2_credentials),
+) -> dict[str, Any]:
+    bearer = await get_official_bearer(creds)
+    response.headers["Cache-Control"] = "no-store"
+    return {"devices": await reader_activity.devices(server_key(), bearer.user_id)}
+
+
 @router.put("/progress/{book_hash}")
 async def put_v2_progress(
     book_hash: str,
     request: V2ProgressRequest,
     creds: ClientCredentials = Depends(require_v2_credentials),
+) -> dict[str, object]:
+    # Only the verified bearer supplied by the reader dependency identifies the owner.
+    owner = getattr(creds.bearer_token, "user_id", None)
+    try:
+        return await _write_progress(book_hash, request, creds, owner)
+    except HTTPException as exc:
+        if owner is not None:
+            await reader_activity.record_attempt(server_key(), owner, book_hash, request, "failed", error=exc.status_code)
+        raise
+
+
+async def _write_progress(
+    book_hash: str, request: V2ProgressRequest, creds: ClientCredentials, owner: int | None,
 ) -> dict[str, object]:
     position = request.position
     fmt = position.format.upper()
@@ -493,7 +577,15 @@ async def put_v2_progress(
         expectedUpdatedAt=request.expectedUpdatedAt,
         force=request.force,
     )
-    result = await _progress_service.update_progress(payload, creds)
+    # Serialize the upstream read/check/write sequence across V2 readers in this worker.
+    key = (id(asyncio.get_running_loop()), book_hash)
+    async with _progress_writes.setdefault(key, asyncio.Lock()):
+        if request.expectedRevision is not None:
+            result = await _progress_service.update_progress(payload, creds, expected_revision=request.expectedRevision)
+        else:
+            result = await _progress_service.update_progress(payload, creds)
+    if result.get("conflictDetected"):
+        result.setdefault("conflictReason", "manual_status")
     projection = str(result.get("projection") or "")
     if "nativeSync" in result:
         native_reason = str(result["nativeSync"])
@@ -512,13 +604,23 @@ async def put_v2_progress(
         read_status = {
             "status": "unchanged" if result.get("conflictDetected") else "skipped",
             "value": None,
-            "source": "manual-status" if result.get("conflictDetected") else "position",
+            "source": "manual-status" if result.get("conflictReason") == "manual_status" else "position",
         }
     if read_status.get("status") == "failed":
         raise HTTPException(
             status_code=502,
             detail="Progress was saved, but Grimmory reading status could not be confirmed. Retry the same position.",
         )
+    if owner is not None:
+        if result.get("conflictDetected"):
+            outcome = "conflict"
+        elif (request.source == "koreader" and native_status != "synced" and not (creds.paired and readest_written and has_readest_position)) or (
+            request.source == "readest" and not readest_written
+        ):
+            outcome = "partial"
+        else:
+            outcome = "synced"
+        await reader_activity.record_attempt(server_key(), owner, book_hash, request, outcome, position=position)
     return {
         **result,
         "operationId": str(request.operationId),
@@ -534,6 +636,23 @@ async def put_v2_progress(
         },
         "readStatus": read_status,
     }
+
+
+@router.get("/continue-reading")
+async def continue_reading(
+    response: Response,
+    limit: int = Query(20, ge=1, le=20),
+    creds: ClientCredentials = Depends(require_v2_credentials),
+) -> dict[str, object]:
+    bearer = await get_official_bearer(creds)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        async with OfficialGrimmoryClient() as client:
+            return await continue_reading_page(client, bearer, limit)
+    except OfficialClientError as exc:
+        if exc.status_code in (401, 403):
+            raise HTTPException(exc.status_code, "Reading list access denied.") from exc
+        raise HTTPException(502, "Cannot load Continue Reading from Grimmory.") from exc
 
 
 @router.get("/books/read-statuses")

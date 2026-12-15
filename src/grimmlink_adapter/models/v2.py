@@ -69,6 +69,7 @@ class V2ProgressRequest(BaseModel):
     fraction: float = Field(ge=0.0, le=1.0)
     position: V2ProgressPosition
     expectedUpdatedAt: int | None = None
+    expectedRevision: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     force: bool = False
 
 

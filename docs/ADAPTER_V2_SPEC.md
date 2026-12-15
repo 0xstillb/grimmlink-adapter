@@ -1,10 +1,93 @@
 # GrimmLink Adapter v2 — Product & Technical Specification
 
 - **Version:** 1.0.0
-- **Status:** Implemented and released as Adapter `v0.1.18`; Pi deployment of the published GHCR image and real-client E2E remain unverified
+- **Status:** Adapter 1.0.0 source. Deployment and physical reader verification remain separate.
 - **Prepared:** 2026-11-07
 - **Target server:** Stock Grimmory, tracking `develop`
 - **Clients:** New GrimmLink KOReader plugin and the existing Readest fork
+
+## Adapter 1.0.0 reader sync
+
+Migration 019 adds a revision and count to the account shelf index and an inventory per device. The V2 prefix stays unchanged. The 0.8 connect and upload routes remain available to older plugins.
+
+### 0.9 / 3.8 Inventory and receipts
+
+- `POST /device/inventory` receives an array of 1–128 distinct {kind, shelf, revision, count} entries. The reader reports the last successful complete sync. An unknown, stale or mismatched index prevents the shortcut. Revisions are account scoped and snapshots expire for this check after 180 seconds. The local marker expires in 24 hours. Preview, retry, repair, two-way cleanup and Force Full Sync use the planner.
+- `GET /device/receipts/{receipt}` returns 202 for pending work, the original acknowledgment or conflict for completed work, and 404 for an unknown or expired receipt. Receipts belong to the issuing device. The plugin keeps pending changes until confirmation.
+
+### 0.10 / 3.9 Verified transfer
+
+`GET /device/download/{bookId}?fileId=…&offset=…` or `?hash=…&offset=…` reuses the verified live book routes. Supply exactly one identity. The Adapter reads from byte zero and sends only the suffix followed by ASCII GL4: and the 64 hexadecimal digits of the whole-file SHA-256. The client checks X-GrimmLink-Offset, the digest and normal book signatures before promotion. Incomplete sources with a declared length cannot produce a valid trailer. An invalid saved prefix requires a clean retry. Account and file identifiers scope partial files. No book file cache is kept on the Adapter.
+
+### 0.11 / 3.10 Editions
+
+The shelf model supports an optional fileRevision derived from an upstream file hash or file modification field. A changed ID, known revision or size triggers a separate copy and a review. Migration requires matching EPUB anchors and an unused destination sidecar. Restoring a retained edition changes only the local mapping.
+
+### 0.12 / 3.11 Route selection and silent sync
+
+On pairing the optional addresses come from READER_LAN_URL and READER_TAILSCALE_URL. The client confirms the alternate endpoint. `GET /device/route/{deviceId}` accepts X-Reader-Nonce (16 random bytes as lowercase hex) and X-Reader-Proof. Both sides use the ASCII hex SHA-256 digest of the grant as the HMAC-SHA256 key. The request signs `probe:{nonce}` and the response signs `reply:{nonce}:{message}` using the exact message string. The signed message contains the local connect result. Never send the bearer in a probe. This is endpoint verification, not transport encryption. Keep both networks private or use HTTPS.
+
+The paired client races only numeric IPv4 HTTP endpoints, caches the winner for up to 60 seconds and forgets it on wake or network notification. Hostnames and HTTPS use sequential checks. A cold dual-route check sends up to two probes. No writes race. Low battery defers automatic shelf sync on wake. Review new editions manually.
+
+### 1.0 / 4.0 Reader maintenance
+
+Devices reports last contact, latest inventory count, outstanding uploads, historical conflicts and failures. Sync Center shows last verified route and offers a local audit, repair copies and retained editions. Shared files count once in the overall storage total. Per-shelf totals can overlap. Existing downloads without a digest have limited integrity checks. Repairs require review and preserve existing files.
+
+## Adapter 0.8.0 paired readers
+
+Routes below are relative to `/api/grimmlink/v2`. Run one Adapter process, retain its SQLite database and keep its metadata encryption key stable. Migration 018 creates the pairing, grants, cache and upload tables.
+
+### 0.6 / 3.5 Direct Connect
+
+- Bind the background account in the Metadata UI. Its scoped session can list readers with `GET /local/readers` and revoke one with `DELETE /local/readers/{device}`. Both revocation and `POST /local/readers/pair` require an interactive login or fresh account proof. Each owner has one active code for five minutes. Five wrong guesses invalidate active codes for that server. Restarting invalidates unused codes.
+- `POST /device/pair` takes a six-digit string `code` and device `name`. Store the returned `deviceToken` privately on the reader. The Adapter stores its digest. Bearer grants survive restarts. `DELETE /device/pair` revokes the caller and cancels its pending Adapter uploads.
+- `GET /device/connect` checks the grant locally, returning version, features, device ID, upload counts and the last background check (`upstream.state` and Unix `checkedAt`). A reachable Adapter can return HTTP 200 while Grimmory is offline. The worker verifies the bound identity and refreshes the account independently. Live book operations still depend on Grimmory.
+- Paired progress uses official book positions, including converted EPUB CFI or a fixed page. Use the legacy KOSync login for native KOSync mirroring.
+
+### 0.7 / 3.6 Cached lists
+
+`GET /device/cache/{kind}/{shelf}` registers a watch for the account. Use regular or magic with a positive shelf ID, zero for the catalog, or continue/0. A cold or expired result returns 404 for live fallback. The worker refreshes watched lists at intervals of at least 90 seconds and stops after seven days without requests. Snapshots include Unix `cachedAt` and `ageSeconds`, expire after a day, and contain no book files. Shelf pages support `since` or `snapshot` plus `offset` with the 0.5 revision contract. A changed snapshot returns 410. Plugin 3.7 limits cached shelf sync to 180 seconds and skips cleanup on any cached plan. Force Full Sync requests live data.
+
+### 0.8 / 3.7 Deferred delivery
+
+`PUT /device/uploads/progress/{hash}` accepts ordinary KOReader V2 progress without force. `POST /device/uploads/metadata` accepts a personal metadata batch with optional localRowId. Identical submissions return HTTP 202 and a receipt until the worker records a result. Metadata retries ignore the envelope timestamp. Repeat the submission to retrieve the final response. Preserve the local row until confirmed. Conflict review goes through the live progress route.
+
+SQLite stores encrypted payloads and results. Workers claim pending rows before network calls, preserve order per device, kind and target, and retry transient errors with delays from five seconds to five minutes. Delivery can repeat after a crash. Successful receipts expire after 30 days. Sessions and file downloads use the existing live APIs. Revocation cannot recall a write already sent to Grimmory.
+
+## Adapter 0.5.0 Shelf Sync
+
+All routes below are relative to `/api/grimmlink/v2` and require reader authentication. The capabilities `shelfDeltaV1` and `magicShelfSync` describe Adapter routes. Probe `GET /magic-shelves` to check upstream availability for the account. Only regular shelves accept membership writes.
+
+1. Request `GET /shelf-sync/{kind}/{id}` with kind `regular` or `magic`. A full response includes `mode`, `shelfId`, `shelfType`, `total`, `snapshotId`, `offset`, `items` and a first-page `revision`. Continue in pages of 100 with `?snapshot=<snapshotId>&offset=100`. Restart after HTTP 410. Check access, identity, duplicate IDs and totals before applying a complete list.
+2. Supply `?since=<64 lowercase hex revision>` with a matching local list. A delta includes `base`, `revision`, `total`, `added` and `updated` summaries and `removed` book IDs. A changed primary file or changed metadata updates the summary. Ordering is ignored. Missing or expired baselines and changes over 100 books return full pages.
+3. Migration 017 retains the three most recently used revisions for each server, account, shelf kind and ID. The Adapter reads complete upstream membership each time. Magic membership must be stable across two scans. An empty or incomplete Magic response is treated as unavailable.
+4. Plugin 3.4 merges by book ID, rejects conflicting file identities and downloads one file at a time. Preview, cancellation, failed downloads and retries leave the prior reader revision in place. Older Adapters use full regular lists. Unavailable Magic Shelves pause cleanup. Keep copies by default. With two-way deletion enabled, verify the plan and recheck all selected shelves before removing eligible managed copies.
+
+## Adapter 0.4.0 Continue Reading
+
+`continueReadingV1` advertises `GET /api/grimmlink/v2/continue-reading?limit=20` for authenticated reader sessions. The independent `continueReadingStatus` flag describes read-status updates. The response is private to the current Grimmory account and sets `Cache-Control: no-store`.
+
+- One `/api/v1/books/page` request combines the READING and RE_READING facets with OR and sorts by descending lastReadTime. The Adapter scans the first 100 matches and returns up to 1–20 supported digital books (default 20). Physical books, folders, audio, missing primary files and entries without a reading time are skipped. Invalid or incomplete pages fail closed. An empty successful page clears the plugin's previous list.
+- The response contains `items` and `truncated`. The flag is true when the requested limit or upstream scan bound was reached with more results. Items carry `bookId`, `bookFileId`, `title`, `fileFormat`, `readStatus`, `lastRead` (epoch seconds) and optional `author`, `fileSizeKb`, `page` and `percentage` (0–100). A missing percentage stays absent. Zero remains zero. The list supplies no locators or filesystem paths.
+- The plugin verifies the selected file ID using the existing hash endpoint and checks the local digest before opening it. Offline mode uses a previously verified hash scoped to the configured account and URLs. Normal progress and conflict handling applies when opening a book.
+- A missing copy can enter regular Shelf Preview. The plugin checks membership and pending removals before offering a separate, explicit `PUT /shelves/{shelf_id}/items/{book_id}`. A successful addition triggers another read of the shelf. Only normal Shelf Sync can download books. The list performs no background downloads and creates no download queue.
+
+## Adapter 0.3.0 reader activity
+
+Migration 016 starts recording authenticated V2 progress PUTs in the Adapter database. There is no historical backfill. Both endpoints use the verified Grimmory user ID and upstream instance, return `Cache-Control: no-store`, and require an Adapter session. Local metadata UI sessions can read devices only.
+
+- `progressHistoryV1` enables `GET /api/grimmlink/v2/progress/{book_hash}/history`. The response contains `bookHash` and up to 25 `items` in reverse insertion order. Entries include `position`, `fraction`, `device`, `source` and client `updatedAt`. Successful uploads are deduplicated by operation ID within retained history. Conflicts, incomplete uploads and serialized positions longer than 32,768 characters are excluded. Reading history does not change the upstream position.
+- `localDeviceDashboard` enables `GET /api/grimmlink/v2/local/devices`. The `devices` list includes up to 32 recent readers with `name`, `source`, `lastAttempt`, `lastSuccess` (server epoch seconds or null), `outcome` (synced, partial, conflict or failed) and optional HTTP `errorCode`. The Adapter uses a hash of source and device ID, falling back to the device name if the ID is absent. It does not expose raw device IDs or upstream error text. No heartbeat or queue data is collected.
+- The local UI displays this data at `/api/grimmlink/v2/local/metadata#devices`. SQLite activity recording is best effort so a local write error does not force an upstream retry. The wheel includes the migration scripts. Containers still use `/app/migrations`.
+
+## Adapter 0.2.0 reader sync
+
+The V2 capabilities response adds `shelfSnapshotV1` and `progressRevisionV1`. Both extensions are optional. Existing list requests and unguarded progress requests keep their V2 wire shapes.
+
+- Request `GET /api/grimmlink/v2/shelves/{id}/items?limit=100&offset=0&snapshot=start`. Read `snapshotId`, `offset`, `total` and `items`. Send the ID in `snapshot` and the number of accepted items in `offset` until the declared total is reached. Reject mixed IDs, truncated pages, duplicate IDs and changing totals. A legacy `cursor` cannot be combined with a snapshot.
+- The first page reads and validates all books and updates ownership once. Continuations recheck account identity and access through the regular shelf list. A separate fresh membership check can precede local cleanup. A snapshot is scoped to the upstream, account and shelf, with a 180-second lifetime and up to 32 cached snapshots or 50,000 books per worker. Larger shelves receive HTTP 413 on the snapshot path. Use one worker or sticky routing. Revoked access returns 403. Unknown, invalidated, expired or evicted snapshots return 410. Discard the partial list and start a new sync.
+- A progress GET includes `revision` for the two upstream positions and `bookUpdatedAt` for the Book API time in seconds. A reviewed local PUT sends these as `expectedRevision` and `expectedUpdatedAt` without `force`. A changed locator, including a change within the same second, returns `conflictDetected: true` with `conflictReason: position_changed`. A newer manual status uses `manual_status`. The plugin pauses these rows, even on HTTP 200. It clears the pause after a successful jump or confirmed upload.
+- Guarded updates read both sources before writing. Concurrent V2 writes to a book serialize within a single worker. Direct Grimmory writes and other workers can still race the final upstream write. A multi-service transaction is unavailable.
 
 ## 1. Executive decision
 
@@ -104,7 +187,9 @@ The legacy `/api/grimmlink/v1/**` contract remains mounted for existing clients.
 | `POST /local/auth/session` | `POST /api/v1/auth/login`; `GET /api/v1/users/me` | LAN | Management UI login with normal Grimmory username/password. |
 | `GET /books/resolve?hash=…` | Reuse a validated Adapter mapping; otherwise exact `current_hash` then `initial_hash` MariaDB `SELECT`, followed by `GET /api/v1/books/{bookId}` to verify access and file identity | Public | Required for unseen hashes on stock Grimmory unless a verified Adapter mapping already exists. Native stock KOReader progress has no `bookId`, so it cannot replace first-time identity lookup. The optional `/api/grimmlink/v1/**` proxy is a fork-only extension, not a stock Grimmory API. `firstSyncHashLookup` reports whether this lookup is configured. |
 | `GET /books/{id}/content?hash=…` | Resolve hash to a verified book/file; `GET /api/v1/books/{bookId}/download` | Public | Required hash must resolve to the requested ID before the Adapter streams content to the authenticated reader. |
-| `GET /shelves`, `GET /shelves/{id}/items` | `GET /api/v1/shelves`; `GET /api/v1/shelves/{shelfId}/books` | Public | Regular shelves only in v2. |
+| `GET /shelves`, `GET /shelves/{id}/items` | `GET /api/v1/shelves`; `GET /api/v1/shelves/{shelfId}/books` | Public | Regular shelf compatibility routes. |
+| `GET /magic-shelves` | `GET /api/v1/app/shelves/magic` | Public | Read-only and conditional on upstream access. |
+| `GET /shelf-sync/{kind}/{id}` | Regular shelf books or `GET /api/v1/app/shelves/magic/{shelfId}/books` | Public | Full snapshot or delta for one accessible shelf. |
 | `PUT/DELETE /shelves/{id}/items/{bookId}` | `POST /api/v1/books/shelves` | Public | Assignment/unassignment changes shelf membership, never deletes a Grimmory book. |
 | `GET /progress/{hash}?reader=koreader` | `GET /api/v1/books/{bookId}` and `GET /api/koreader/syncs/progress/{bookHash}`; Prose CFI→XPointer for a newer EPUB Book position | Public | The newest verified position is returned as KOReader XPointer/page. Conversion failure returns 424 rather than an older page. |
 | `GET /progress/{hash}?reader=readest` | `GET /api/v1/books/{bookId}` and, when KOSync credentials are linked, `GET /api/koreader/syncs/progress/{bookHash}`; Prose XPointer→CFI when native EPUB is newer | Public | The newest verified position is returned as CFI/page. A Book-only session cannot inspect native progress. |

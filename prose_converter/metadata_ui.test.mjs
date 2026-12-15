@@ -24,6 +24,8 @@ const dom = new JSDOM(html, {
   beforeParse(window) {
     window.sessionStorage.setItem('grimmlink.metadata.session', 'test-token');
     window.Element.prototype.scrollIntoView = () => {};
+    window.scrollTo = () => {};
+    window.confirm = () => true;
     window.setInterval = () => 0;
     window.fetch = async (url, options) => {
       requests.push([url, options?.method]);
@@ -32,6 +34,18 @@ const dom = new JSDOM(html, {
       if (url.includes('/automation/runs/1/results')) return response({ items: [{ book_id: 646, result: { title: 'เล่มจากรอบนี้', state: 'failed', reason: 'book_file_not_found' } }], total: 1, historyComplete: true });
       if (url.endsWith('/automation/runs/1/retry') && options?.method === 'POST') return response({ runId: 'retry-id' });
       if (url.endsWith('/capabilities')) return response({});
+      if (url.endsWith('/local/readers/abc') && options.method === 'DELETE') {
+        assert.equal(JSON.parse(options.body).username, 'reader');
+        return response({revoked:true});
+      }
+      if (url.endsWith('/local/readers/pair')) return response({code:'006172'});
+      if (url.endsWith('/local/readers')) return response({
+        devices:[{id:'abc',name:'<img src=x>',lastSeen:1234,pending:1}],confirmLogin:true
+      });
+      if (url.endsWith('/local/devices')) return response({devices:[
+        {name:'<img src=x onerror=alert(1)>',source:'koreader',outcome:'conflict',lastAttempt:1800000000,lastSuccess:null},
+        {name:'Tablet',source:'readest',outcome:'failed',errorCode:502,lastAttempt:1800000000,lastSuccess:1700000000},
+      ]});
       throw new Error(`Unexpected request: ${url}`);
     };
   },
@@ -61,6 +75,28 @@ assert.match(results.textContent, /อ่านไฟล์ OPF หรือ met
 assert.ok(results.textContent.includes('<img src=x onerror=alert(1)>'));
 assert.equal(results.querySelector('img'), null, 'book titles must be displayed as text');
 assert.equal(results.querySelector('details[open]'), null, 'issues are visible without opening details');
+dom.window.location.hash = '#devices';
+await waitFor(() => doc.querySelectorAll('#deviceList article').length === 2);
+assert.match(doc.querySelector('#deviceList').textContent, /รอเลือกตำแหน่ง/);
+assert.match(doc.querySelector('#deviceList').textContent, /HTTP 502/);
+assert.equal(doc.querySelector('#deviceList img'),null);
+assert.equal(doc.querySelector('#devices').hidden,false);
+await waitFor(() => doc.querySelector('#readerGrants article'));
+assert.equal(doc.querySelector('#readerGrants img'),null);
+assert.match(doc.querySelector('#readerGrants').textContent, /รอส่ง 1/);
+doc.querySelector('#readerUser').value = 'reader';
+doc.querySelector('#readerPassword').value = 'example';
+doc.querySelector('#readerPair').click();
+await waitFor(() => doc.querySelector('#readerPin').textContent === '006172');
+assert.ok(requests.some(([url, method]) => url.endsWith('/local/readers/pair') && method === 'POST'));
+assert.equal(doc.querySelector('#readerPassword').value, '');
+const revoke = doc.querySelector('#readerGrants button');
+await revoke.onclick();
+assert.ok(!requests.some(([,method]) => method === 'DELETE'));
+doc.querySelector('#readerPassword').value = 'example';
+await revoke.onclick();
+assert.equal(doc.querySelector('#readerPassword').value, '');
+assert.ok(requests.some(([url,method]) => method === 'DELETE' && url.endsWith('/local/readers/abc')));
 assert.deepEqual(errors, []);
 dom.window.close();
 console.log('Metadata activity UI: ok');

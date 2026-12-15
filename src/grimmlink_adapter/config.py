@@ -19,6 +19,10 @@ class Settings(BaseSettings):
     ADAPTER_HOST: str = Field(default="0.0.0.0", description="Host to bind the adapter server")
     ADAPTER_PORT: int = Field(default=8085, description="Port to bind the adapter server")
 
+    # Optional trusted reader endpoints advertised at pairing, subject to device confirmation.
+    READER_LAN_URL: str = ""
+    READER_TAILSCALE_URL: str = ""
+
     # Upstream Official Grimmory
     GRIMMORY_BASE_URL: str = Field(
         default="http://localhost:6060",
@@ -161,6 +165,8 @@ class Settings(BaseSettings):
             Path(__file__).resolve().parent.parent.parent.parent / "migrations",
             Path(__file__).resolve().parent.parent.parent / "migrations",
         ]
+        if self.MIGRATIONS_DIR == "migrations":
+            candidates.append(Path(__file__).resolve().parent / "migrations")
         for candidate in candidates:
             if candidate.exists() and candidate.is_dir():
                 return candidate
