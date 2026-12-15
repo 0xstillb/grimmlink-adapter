@@ -6,7 +6,7 @@
 
 ## Quick links
 
-**Adapter 1.0.1 / Plugin 4.0.0** resolves paired-reader progress hashes against Grimmory before upload and improves upload failure diagnostics. Adapter 1.0.0 / Plugin 4.0.0 adds [verified routing without SSID, instant shelf checks, receipts and resumable downloads](docs/ADAPTER_V2_SPEC.md#adapter-100-reader-sync). Upgrade the Adapter before pairing Plugin 4.0. See [Thai](README.th.md) or [English](README.en.md) for installation, storage and edition recovery.
+**Adapter 1.0.2 / Plugin 4.0.0** verifies missing EPUB file types with Grimmory and converts positions in EPUBs up to 128 MiB. See [verified routing, instant shelf checks, receipts and resumable downloads](docs/ADAPTER_V2_SPEC.md#adapter-100-reader-sync). Upgrade the Adapter before pairing Plugin 4.0. See [Thai](README.th.md) or [English](README.en.md) for installation, storage and edition recovery.
 
 Adapter **0.8.0** and Plugin **3.7** introduced [Direct Connect, cached reading lists and queued uploads](docs/ADAPTER_V2_SPEC.md#adapter-080-paired-readers). Pair once in **Devices** and test the Adapter without waiting for Grimmory. Setup in [Thai](README.th.md) or [English](README.en.md).
 

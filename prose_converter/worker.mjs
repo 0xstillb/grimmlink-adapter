@@ -10,7 +10,7 @@ import {
   xPointerToCfi,
 } from '@prose-reader/koreader';
 
-const MAX_EPUB_BYTES = 64 * 1024 * 1024;
+const MAX_EPUB_BYTES = 128 * 1024 * 1024;
 const MAX_XML_BYTES = 4 * 1024 * 1024;
 
 const spineIndexOf = (kind, locator) => {
