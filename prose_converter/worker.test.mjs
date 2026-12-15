@@ -38,17 +38,19 @@ const requests = [
   { file, hash, kind: 'xpointer', locator: '/body/DocFragment[1]/body/p/text().3' },
   { file, hash, kind: 'cfi', locator: secondCfi },
   { file, hash: '0'.repeat(hash.length), kind: 'cfi', locator: cfi },
+  { file, hash, kind: 'xpointer', locator: '/body[1]/DocFragment[1]/body[1]/p[1]/text()[1].3' },
 ];
 const run = spawnSync(process.execPath, [worker], {
   input: `${requests.map((request) => JSON.stringify(request)).join('\n')}\n`, encoding: 'utf8',
 });
 assert.equal(run.status, 0, run.stderr);
-const [xpointer, back, second, wrong] = run.stdout.trim().split('\n').map((line) => JSON.parse(line));
+const [xpointer, back, second, wrong, indexed] = run.stdout.trim().split('\n').map((line) => JSON.parse(line));
 assert.equal(xpointer.status, 'ok', run.stdout);
 assert.equal(back.status, 'ok', run.stdout);
 assert.equal(back.locator, cfi);
 assert.equal(second.status, 'ok');
 assert.equal(second.locator, '/body/DocFragment[2]/body/p/text().2');
 assert.equal(wrong.status, 'identity-mismatch');
+assert.equal(indexed.locator, cfi);
 process.stdout.write('Prose EPUB round trip and identity guard passed\n');
 process.exit(0);

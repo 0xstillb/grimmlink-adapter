@@ -19,8 +19,12 @@ from grimmlink_adapter.security.auth_extractor import ClientCredentials
 from grimmlink_adapter.services.progress_service import ProgressService
 
 logger = logging.getLogger(__name__)
-MAX_EPUB_BYTES = 64 * 1024 * 1024
+MAX_EPUB_BYTES = 128 * 1024 * 1024
 MAX_CACHE_BYTES = 128 * 1024 * 1024
+
+
+class ConversionUnavailable(ValueError):
+    """A fixed diagnostic code, safe to log without a book name or location."""
 
 
 class ProseConverter:
@@ -28,7 +32,7 @@ class ProseConverter:
         self._lock = asyncio.Lock()
         self._worker: asyncio.subprocess.Process | None = None
         self._directory: tempfile.TemporaryDirectory[str] | None = None
-        self._files: OrderedDict[tuple[str, int], tuple[Path, int]] = OrderedDict()
+        self._files: OrderedDict[tuple[str, int, int], tuple[Path, int]] = OrderedDict()
 
     @staticmethod
     def _worker_path() -> Path:
@@ -47,32 +51,41 @@ class ProseConverter:
         return self._worker
 
     async def _download(self, book_hash: str, creds: ClientCredentials) -> Path:
-        bearer, book_id, _, book_format = await ProgressService._resolve_bearer_book(
+        bearer, book_id, file_id, book_format = await ProgressService._resolve_bearer_book(
             creds, book_hash,
         )
-        if str(book_format).upper() != "EPUB":
-            raise ValueError("Only an exact EPUB file can be converted")
-        cache_key = (book_hash, book_id)
+        if not file_id or (book_format and book_format.upper() != "EPUB"):
+            raise ConversionUnavailable("not-an-exact-epub")
+        cache_key = (book_hash, book_id, file_id)
         cached = self._files.get(cache_key)
         if cached is not None and cached[0].is_file():
             self._files.move_to_end(cache_key)
             return cached[0]
         if self._directory is None:
             self._directory = tempfile.TemporaryDirectory(prefix="grimmlink-prose-")
-        target = Path(self._directory.name) / hashlib.sha256(f"{book_id}:{book_hash}".encode()).hexdigest()
+        target = Path(self._directory.name) / hashlib.sha256(f"{book_id}:{file_id}:{book_hash}".encode()).hexdigest()
         client = OfficialGrimmoryClient()
         stream = None
         size = 0
         try:
+            # MariaDB maps the hash to IDs only. /download serves the primary
+            # file, so verify that exact file before inferring a missing type.
+            if not book_format:
+                book = await client.get_book_by_id(book_id, bearer)
+                primary = book.get("primaryFile")
+                if book.get("id") != book_id or not isinstance(primary, dict) or primary.get("id") != file_id:
+                    raise ConversionUnavailable("primary-file-mismatch")
+                if str(primary.get("bookType") or primary.get("extension")).upper() != "EPUB":
+                    raise ConversionUnavailable("primary-file-not-epub")
             stream = await client.download_book_stream(book_id, bearer)
             with target.open("wb") as output:
                 async for chunk in stream.aiter_bytes():
                     size += len(chunk)
                     if size > MAX_EPUB_BYTES:
-                        raise ValueError("EPUB exceeds converter size limit")
+                        raise ConversionUnavailable("epub-too-large")
                     output.write(chunk)
             if size == 0:
-                raise ValueError("EPUB download was empty")
+                raise ConversionUnavailable("empty-download")
         except BaseException:
             target.unlink(missing_ok=True)
             raise
@@ -115,7 +128,8 @@ class ProseConverter:
                             cached_path.unlink(missing_ok=True)
                             break
             except (OSError, ValueError, HTTPException, OfficialClientError) as exc:
-                logger.warning("Prose conversion unavailable: %s", type(exc).__name__)
+                logger.warning("Prose conversion unavailable: %s",
+                               str(exc) if isinstance(exc, ConversionUnavailable) else type(exc).__name__)
                 reset_worker = isinstance(exc, (TimeoutError, BrokenPipeError, json.JSONDecodeError))
             if reset_worker and self._worker is not None and self._worker.returncode is None:
                 self._worker.kill()
