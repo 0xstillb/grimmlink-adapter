@@ -293,8 +293,42 @@ class ProgressService:
         rows = await BookIdentityStore.lookup_by_current_hash(server, user_id, book_hash)
         if not rows:
             rows = await BookIdentityStore.lookup_by_initial_hash(server, user_id, book_hash)
-        if requested_book_id is not None:
-            rows = [row for row in rows if row.book_id == requested_book_id]
+        if not rows:
+            # A paired-reader upload can arrive before this hash has been seen
+            # by a shelf or book lookup. Resolve it through the same verified
+            # hash service used by the book API, which checks the current
+            # Grimmory identity and persists the scoped mapping.
+            from grimmlink_adapter.services.book_service import (
+                AmbiguousBookError,
+                BookInaccessibleError,
+                BookNotFoundError,
+                BookResolutionUnavailableError,
+                BookService,
+                BookVerificationError,
+            )
+
+            try:
+                row = await BookService().resolve_book_by_hash(
+                    server=server, user=user_id, book_hash=book_hash, creds=creds,
+                )
+            except BookNotFoundError as exc:
+                raise HTTPException(status_code=404, detail="No verified book matches this progress hash.") from exc
+            except AmbiguousBookError as exc:
+                raise HTTPException(status_code=409, detail="Progress hash matches multiple books.") from exc
+            except BookInaccessibleError as exc:
+                raise HTTPException(status_code=403, detail="The matched book is not accessible to this account.") from exc
+            except BookVerificationError as exc:
+                raise HTTPException(status_code=502, detail="Could not verify the book mapping with Grimmory.") from exc
+            except BookResolutionUnavailableError as exc:
+                raise HTTPException(
+                    status_code=501,
+                    detail="A verified hash-to-book mapping is required for Bearer progress.",
+                ) from exc
+            if requested_book_id is not None and row.book_id != requested_book_id:
+                raise HTTPException(status_code=409, detail="The submitted bookId does not match the verified progress hash.")
+            return bearer, row.book_id, row.book_file_id or None, row.format
+        if requested_book_id is not None and not any(row.book_id == requested_book_id for row in rows):
+            raise HTTPException(status_code=409, detail="The submitted bookId does not match the verified progress hash.")
         if len(rows) != 1:
             code = status.HTTP_409_CONFLICT if len(rows) > 1 else status.HTTP_501_NOT_IMPLEMENTED
             detail = "Book hash mapping is ambiguous." if len(rows) > 1 else "A verified hash-to-book mapping is required for Bearer progress."

@@ -1,6 +1,7 @@
 """Session 06 progress normalization and conflict coverage."""
 
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -9,16 +10,33 @@ from fastapi import HTTPException
 from grimmlink_adapter.models.grimmlink import KoreaderProgressPayload
 from grimmlink_adapter.models.internal import ProgressSnapshot
 from grimmlink_adapter.security.auth_extractor import ClientCredentials
+from grimmlink_adapter.services.book_service import BookService
 from grimmlink_adapter.services.progress_service import (
     ProgressService,
     official_fraction_to_display_percent,
     snapshot_from_grimmlink,
 )
 from grimmlink_adapter.services.request_auth import VerifiedBearer
+from grimmlink_adapter.state.book_identity import BookIdentityStore
 from grimmlink_adapter.state.cache import ProgressStateCache
 
 CREDS = ClientCredentials(username="reader", md5_key="md5")
 BEARER_CREDS = ClientCredentials(bearer_token="jwt-token")
+
+
+@pytest.mark.asyncio
+async def test_bearer_progress_resolves_and_persists_hash_mapping_on_cache_miss() -> None:
+    verified = SimpleNamespace(book_id=442, book_file_id=1202, format="EPUB")
+    with patch(
+        "grimmlink_adapter.services.progress_service.get_official_bearer",
+        new=AsyncMock(return_value=VerifiedBearer("jwt-token", 7)),
+    ), patch.object(BookIdentityStore, "lookup_by_current_hash", new=AsyncMock(return_value=[])), patch.object(
+        BookIdentityStore, "lookup_by_initial_hash", new=AsyncMock(return_value=[]),
+    ), patch.object(BookService, "resolve_book_by_hash", new=AsyncMock(return_value=verified)) as resolve:
+        result = await ProgressService._resolve_bearer_book(BEARER_CREDS, "book-md5", 442)
+
+    assert result == ("jwt-token", 442, 1202, "EPUB")
+    resolve.assert_awaited_once()
 
 
 def test_official_fraction_and_legacy_percent_are_not_double_scaled() -> None:
