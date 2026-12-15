@@ -205,6 +205,11 @@ async def replay() -> None:
             _access.pop((server(), job["owner"]), None)
         if error in (400, 404, 409, 413, 422):
             state = "failed"
+        detail = getattr(exc, "detail", None) or type(exc).__name__
+        log.warning(
+            "Reader upload failed kind=%s status=%s detail=%s",
+            job["kind"], error, str(detail).replace("\n", " ")[:240],
+        )
     except Exception as exc:
         log.warning("Reader upload deferred (%s)", type(exc).__name__)
         error = 503
