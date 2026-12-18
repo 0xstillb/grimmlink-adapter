@@ -69,8 +69,12 @@ async def test_connect_never_contacts_grimmory_and_survives_restart(
     test_client: AsyncClient, monkeypatch
 ):
     client = test_client
-    assert (await client.post(ISSUE, headers=await admin(interactive=False))).status_code == 403
     assert (await client.post(ISSUE, headers=await admin(8))).status_code == 409
+    await Store.execute(
+        "INSERT INTO metadata_accounts(server,user_id,encrypted_credentials) VALUES(?,8,'fake')",
+        (devices.server(),),
+    )
+    assert (await client.post(ISSUE, headers=await admin(interactive=False))).status_code == 403
     headers = await paired(client)
     monkeypatch.setattr(AdapterSessionStore, "_sessions", {})
     upstream = AsyncMock(side_effect=TimeoutError)
@@ -96,9 +100,26 @@ async def test_connect_never_contacts_grimmory_and_survives_restart(
     assert (await client.get(CONNECT, headers=headers)).status_code == 401
 
 
+async def test_single_linked_account_can_manage_readers_from_auto_session(test_client: AsyncClient):
+    auto = await admin(interactive=False)
+    listing = await test_client.get(BASE + "/local/readers", headers=auto)
+    assert listing.status_code == 200 and listing.json()["confirmLogin"] is False
+    issue = await test_client.post(ISSUE, headers=auto)
+    assert issue.status_code == 200
+    claim = await test_client.post(PAIR, json={"name": "Test", "code": issue.json()["code"]})
+    assert claim.status_code == 200
+    device_id = claim.json()["deviceId"]
+    assert (await test_client.delete(BASE + "/local/readers/" + device_id, headers=auto)).status_code == 200
+    assert (await test_client.post(ISSUE, headers=await admin(8, interactive=False))).status_code == 403
+
+
 async def test_auto_session_requires_correct_account_proof_for_management(
     test_client: AsyncClient, monkeypatch
 ):
+    await Store.execute(
+        "INSERT INTO metadata_accounts(server,user_id,encrypted_credentials) VALUES(?,8,'fake')",
+        (devices.server(),),
+    )
     auto = await admin(interactive=False)
     device = await paired(test_client)
     device_id = (await test_client.get(CONNECT, headers=device)).json()["deviceId"]

@@ -101,11 +101,11 @@
       <div class="page-heading"><div><p class="eyebrow">GRIMMLINK / SETTINGS</p><h1 id="setupTitle" tabindex="-1">ตั้งค่า</h1><p class="subtitle">ตั้งค่า GrimmLink ให้พร้อม แล้วจัดการข้อมูลหนังสือได้จากที่เดียว</p></div></div>
       <div class="layout"><div class="stack" id="setupStack">
         <article class="card" id="loginPanel" tabindex="-1"><div class="card-header"><span class="icon-box"><svg aria-hidden="true"><use href="#i-link"/></svg></span><div><h2>สถานะการเชื่อมต่อ</h2><p>หน้า Metadata เชื่อมต่ออัตโนมัติด้วยบัญชีงานเบื้องหลังของ Grimmory</p></div></div>
-          <div class="card-body"><div class="note" id="firstLoginNote" hidden><strong>ตั้งค่าครั้งแรกเท่านั้น</strong>เข้าสู่ระบบเพื่อผูกบัญชีงานเบื้องหลัง หลังจากนั้นหน้า Metadata จะเชื่อมต่อให้อัตโนมัติใน Wi‑Fi บ้านและ Tailscale</div><form id="loginForm" hidden><div class="row"><div class="field"><label for="username">Grimmory username</label><input id="username" autocomplete="username" placeholder="ชื่อผู้ใช้ Grimmory" required></div><div class="field"><label for="password">Grimmory password</label><div class="password-field"><input id="password" type="password" autocomplete="current-password" placeholder="รหัสผ่าน Grimmory" required><button type="button" data-reveal="password" aria-label="แสดงรหัสผ่าน Grimmory" aria-pressed="false">แสดง</button></div></div></div><div class="actions"><button class="primary" id="login" type="submit">ผูกบัญชีครั้งแรก <svg aria-hidden="true"><use href="#i-arrow"/></svg></button><span class="helper">Readest และ KOReader ยังใช้บัญชี KOSync ในแอปอ่านตามเดิม</span></div></form>
+          <div class="card-body"><div class="note" id="firstLoginNote" hidden><strong>ตั้งค่าครั้งแรกเท่านั้น</strong>เข้าสู่ระบบเพื่อผูกบัญชีงานเบื้องหลัง หลังจากนั้นหน้า Metadata จะเชื่อมต่อให้อัตโนมัติใน Wi‑Fi บ้านและ Tailscale</div><form id="loginForm" hidden><div class="row"><div class="field"><label for="username">Grimmory username</label><input id="username" autocomplete="username" placeholder="ชื่อผู้ใช้ Grimmory" required></div><div class="field"><label for="password">Grimmory password</label><div class="password-field"><input id="password" type="password" autocomplete="current-password" placeholder="รหัสผ่าน Grimmory" required><button type="button" data-reveal="password" aria-label="แสดงรหัสผ่าน Grimmory" aria-pressed="false">แสดง</button></div></div></div><div class="actions"><button class="primary" id="login" type="submit">ผูกบัญชีครั้งแรก <svg aria-hidden="true"><use href="#i-arrow"/></svg></button><span class="helper">เครื่องอ่านที่จับคู่ใช้บัญชี Grimmory ผ่าน Adapter</span></div></form>
           <div id="connectedPanel" hidden><div class="signed-in"><span class="avatar"><svg aria-hidden="true"><use href="#i-check"/></svg></span><div><strong>Metadata พร้อมใช้งาน</strong><p id="connectedName">เชื่อมต่อด้วยบัญชีงานเบื้องหลัง</p></div></div><button id="logout" hidden>ออกจากระบบ</button></div><p id="loginMessage" class="feedback" role="status"></p></div>
         </article>
-        <article class="card" id="databasePanel" tabindex="-1"><div class="card-header"><span class="icon-box"><svg aria-hidden="true"><use href="#i-db"/></svg></span><div><h2>เตรียม Sync หนังสือครั้งแรก</h2><p>ให้ Adapter จับคู่ไฟล์กับหนังสือใน Grimmory ได้อัตโนมัติ</p></div></div>
-          <div class="card-body"><div class="note" id="syncSetupStatus" role="status"><strong>กำลังตรวจสอบการตั้งค่า</strong>กำลังอ่านสถานะการจับคู่หนังสือจาก Adapter…</div><p class="helper">ขั้นตอนนี้เตรียมการจับคู่หนังสือจากไฟล์ ไม่ได้สั่ง Sync หนังสือทุกเล่ม การ Sync shelf และตำแหน่งอ่านเริ่มจาก Readest หรือ KOReader</p><p><a href="#diagnostics">ตรวจสอบการเชื่อมต่อจริงในหน้าตรวจสอบระบบ</a></p><details id="dbConfigDetails"><summary>ดูวิธีตั้งค่าฐานข้อมูล (ขั้นสูง)</summary>
+        <article class="card" id="databasePanel" tabindex="-1"><div class="card-header"><span class="icon-box"><svg aria-hidden="true"><use href="#i-db"/></svg></span><div><h2>การจับคู่ไฟล์หนังสือ</h2><p>ให้ Adapter จับคู่ไฟล์กับหนังสือใน Grimmory ได้อัตโนมัติ</p></div></div>
+          <div class="card-body"><div class="note" id="syncSetupStatus" role="status"><strong>กำลังตรวจสอบการตั้งค่า</strong>กำลังอ่านสถานะการจับคู่หนังสือจาก Adapter…</div><p class="helper">การตั้งค่านี้ช่วยค้นหาหนังสือจากไฟล์ โดยไม่เริ่มซิงก์หนังสือ</p><details id="dbConfigDetails"><summary>ดูวิธีตั้งค่าฐานข้อมูล (ขั้นสูง)</summary>
           <form id="dbForm"><div class="note"><strong>ตั้งค่าครั้งเดียว สำหรับหนังสือทุกเล่ม</strong>ใช้บัญชีฐานข้อมูลที่อ่านได้อย่างเดียว กรอกข้อมูลด้านล่างเพื่อสร้างค่าตั้งค่า แล้วนำไปใส่ในไฟล์ <code>.env</code> ของ Adapter</div>
             <div class="row host-row"><div class="field"><label for="dbHost">Database host</label><input id="dbHost" placeholder="grimmory-db หรือ 192.168.1.20" required autocomplete="off" spellcheck="false"></div><div class="field"><label for="dbPort">Port</label><input id="dbPort" type="number" value="3306" min="1" max="65535" required></div></div>
             <div class="row"><div class="field"><label for="dbName">Database name</label><input id="dbName" value="grimmory" required spellcheck="false"></div><div class="field"><label for="dbUser">Read-only username</label><input id="dbUser" placeholder="เช่น grimmlink_reader" required autocomplete="off" spellcheck="false"></div></div>
@@ -114,7 +114,7 @@
             <div class="actions"><button class="primary" id="copyDbConfig" type="submit"><svg aria-hidden="true"><use href="#i-copy"/></svg>คัดลอกค่าตั้งค่า .env</button><span class="helper">ยังไม่มีการเปลี่ยนค่าบนเซิร์ฟเวอร์</span></div><p id="copyDbMessage" class="feedback" role="status"></p>
           <p class="helper">ข้อมูลในฟอร์มนี้อยู่ในเบราว์เซอร์เท่านั้น · ค่าที่คัดลอกมีรหัสผ่าน เก็บไฟล์ .env เป็นส่วนตัว</p></form></details></div>
         </article>
-      </div><aside class="aside-card"><h3>บัญชีแต่ละส่วน</h3><p><strong>Grimmory</strong> ใช้จัดการ Library และ Metadata ในหน้านี้</p><p><strong>KOSync</strong> ใส่ใน Readest หรือ KOReader เพื่อ Sync ตำแหน่งอ่าน</p><p><strong>Database</strong> ใช้ค้นหาหนังสือจากไฟล์</p><div class="divider"></div><p style="margin:0">ใช้ในวง LAN ได้ผ่าน IP ของเครื่อง หรือ <code>Grimmlink.local:8085</code> เมื่อเปิด mDNS และเครือข่ายรองรับ</p></aside></div>
+      </div><aside class="aside-card"><h3>จัดการระบบ</h3><p>ตรวจการเชื่อมต่อ ฐานข้อมูล และโฟลเดอร์เมื่อพบปัญหา</p><p><a href="#diagnostics">เปิดหน้าตรวจสอบระบบ →</a></p><div class="divider"></div><h3>เครื่องอ่าน</h3><p>ดูสถานะและจัดการอุปกรณ์ที่จับคู่ไว้</p><p><a href="#devices">จัดการเครื่องอ่าน →</a></p></aside></div>
     </section>
     <section id="diagnostics" class="page" aria-labelledby="diagnosticsTitle" hidden>
       <p class="eyebrow">GRIMMLINK / DIAGNOSTICS</p><h1 id="diagnosticsTitle" tabindex="-1">ตรวจสอบความพร้อมของระบบ</h1><p class="subtitle">ดูว่าอะไรพร้อมใช้งาน อะไรต้องแก้ และดาวน์โหลดรายงานเพื่อช่วยหาสาเหตุ</p>
@@ -123,26 +123,11 @@
     </section>
     <section id="devices" class="page" aria-labelledby="devicesTitle" hidden>
       <p class="eyebrow">GRIMMLINK / READERS</p>
-      <h1 id="devicesTitle" tabindex="-1">อุปกรณ์ที่ส่งตำแหน่งอ่าน</h1>
-      <p class="subtitle">ผลการส่งตำแหน่งผ่าน Adapter ของบัญชีนี้ แสดงตามเวลาที่เซิร์ฟเวอร์ได้รับคำขอ ข้อมูลนี้ไม่ได้บอกว่าเครื่องกำลังออนไลน์อยู่หรือไม่</p>
-      <div class="actions"><button class="primary" id="refreshDevices">โหลดข้อมูลล่าสุด</button><a href="#diagnostics">ตรวจสอบระบบ</a></div>
-      <article class="card"><div class="card-body">
-        <h2>เครื่องอ่านที่จับคู่</h2>
-        <p class="helper">เชื่อมบัญชีงานเบื้องหลังในหน้า Metadata ก่อน จากนั้นเปิด Settings → Connection → Pair Device บนเครื่องอ่าน ใช้ HTTPS หรือเครือข่ายส่วนตัวที่เชื่อถือได้</p>
-        <div id="readerGrants" class="device-list"></div>
-        <form id="readerPairForm">
-          <div id="readerProof" hidden>
-            <p>ยืนยันบัญชี Grimmory ก่อนสร้างรหัสหรือเพิกถอนสิทธิ์</p>
-            <label>บัญชี Grimmory <input id="readerUser" autocomplete="username"></label>
-            <label>รหัสผ่าน <input id="readerPassword" type="password" autocomplete="current-password"></label>
-          </div>
-          <div class="actions"><button class="primary" id="readerPair" type="submit">สร้างรหัสจับคู่</button>
-          <strong id="readerPin" role="status" style="font-size:1.35rem;letter-spacing:.15em"></strong></div>
-          <p class="helper" role="status" id="readerInfo"></p>
-        </form>
-      </div></article>
-      <p id="deviceSummary" role="status" class="helper">เชื่อมต่อบัญชีเพื่อดูอุปกรณ์</p>
-      <div id="deviceList" class="device-list"></div>
+      <div class="reader-heading"><div><h1 id="devicesTitle" tabindex="-1">เครื่องอ่าน</h1><p class="subtitle">จัดการอุปกรณ์และดูผลการส่งตำแหน่งอ่านล่าสุด</p></div><button id="refreshDevices">โหลดข้อมูลล่าสุด</button></div>
+      <div class="reader-layout"><div class="stack"><section aria-labelledby="pairedTitle"><div class="section-heading"><div><h2 id="pairedTitle">เครื่องอ่านที่จับคู่</h2><p class="helper">อุปกรณ์ที่ได้รับอนุญาตให้เชื่อมต่อบัญชีนี้</p></div></div><div id="readerGrants" class="device-list"></div></section>
+      <section aria-labelledby="activityTitle"><div class="section-heading"><div><h2 id="activityTitle">ผลการส่งตำแหน่ง</h2><p id="deviceSummary" role="status" class="helper">เชื่อมต่อบัญชีเพื่อดูอุปกรณ์</p></div></div><div id="deviceList" class="device-list"></div><p class="helper">เวลาที่แสดงคือเวลาที่ Adapter ได้รับคำขอ และไม่ได้ยืนยันว่าอุปกรณ์ออนไลน์อยู่</p></section></div>
+      <aside class="reader-aside"><article class="card pair-panel"><p class="eyebrow-small">PAIR A READER</p><h2>เพิ่มเครื่องอ่าน</h2><p class="helper">เปิด Settings → Connection → Pair Device บนเครื่องอ่าน แล้วใส่รหัสที่สร้างจากหน้านี้</p><form id="readerPairForm"><button class="primary" id="readerPair" type="submit">สร้างรหัสจับคู่</button><strong id="readerPin" role="status"></strong><p class="helper" role="status" id="readerInfo"></p></form></article><p class="helper">มีปัญหาในการเชื่อมต่อ? <a href="#diagnostics">ตรวจสอบระบบ</a></p></aside></div>
+      <dialog id="readerProofDialog" aria-labelledby="readerProofTitle" aria-describedby="readerProofHint"><form id="readerProofForm"><h2 id="readerProofTitle">ยืนยันบัญชี Grimmory</h2><p id="readerProofHint">ยืนยันสิทธิ์ก่อนจัดการเครื่องอ่าน</p><div id="readerProof"><label>บัญชี Grimmory <input id="readerUser" autocomplete="username" required></label><label>รหัสผ่าน <input id="readerPassword" type="password" autocomplete="current-password" required></label></div><div class="actions"><button type="button" id="cancelReaderProof">ยกเลิก</button><button class="primary" type="submit">ยืนยัน</button></div></form></dialog>
     </section>
     <section id="metadata" class="page" aria-labelledby="metadataTitle" hidden>
       <p class="eyebrow">GRIMMLINK / METADATA</p><h1 id="metadataTitle" tabindex="-1">อัปเดตข้อมูลหนังสือ</h1><p class="subtitle">นำข้อมูลจาก OPF หรือ sidecar เข้า Grimmory โดยตรวจดูการเปลี่ยนแปลงก่อนบันทึก</p>
@@ -188,6 +173,25 @@
   // Translate the static template before inserting account or library data.
   if (english) {
     const labels = {
+      "เครื่องอ่านที่จับคู่": "Paired readers",
+      "จัดการอุปกรณ์และดูผลการส่งตำแหน่งอ่านล่าสุด": "Manage readers and review the latest progress uploads.",
+      "อุปกรณ์ที่ได้รับอนุญาตให้เชื่อมต่อบัญชีนี้": "Devices authorized to connect to this account.",
+      "ผลการส่งตำแหน่ง": "Progress uploads",
+      "เวลาที่แสดงคือเวลาที่ Adapter ได้รับคำขอ และไม่ได้ยืนยันว่าอุปกรณ์ออนไลน์อยู่": "Times show when the Adapter received requests. They do not indicate whether a device is online.",
+      "เพิ่มเครื่องอ่าน": "Add a reader",
+      "เปิด Settings → Connection → Pair Device บนเครื่องอ่าน แล้วใส่รหัสที่สร้างจากหน้านี้": "On your reader, open Settings → Connection → Pair Device and enter the code generated here.",
+      "มีปัญหาในการเชื่อมต่อ?": "Connection problem?",
+      "ยืนยันบัญชี Grimmory": "Confirm your Grimmory account",
+      "ยืนยันสิทธิ์ก่อนจัดการเครื่องอ่าน": "Confirm your identity before managing readers.",
+      "ยืนยัน": "Confirm",
+      "จัดการระบบ": "System",
+      "การจับคู่ไฟล์หนังสือ": "Book file matching",
+      "การตั้งค่านี้ช่วยค้นหาหนังสือจากไฟล์ โดยไม่เริ่มซิงก์หนังสือ": "This setting matches book files without starting a sync.",
+      "ตรวจการเชื่อมต่อ ฐานข้อมูล และโฟลเดอร์เมื่อพบปัญหา": "Check the connection, database, and folders when troubleshooting.",
+      "เปิดหน้าตรวจสอบระบบ →": "Open diagnostics →",
+      "ดูสถานะและจัดการอุปกรณ์ที่จับคู่ไว้": "View and manage paired devices.",
+      "จัดการเครื่องอ่าน →": "Manage readers →",
+      "เครื่องอ่านที่จับคู่ใช้บัญชี Grimmory ผ่าน Adapter": "Paired readers use your Grimmory account through the Adapter.",
       "ข้ามไปเนื้อหา": "Skip to content",
       "เมนูหลัก": "Main navigation",
       "ภาพรวม": "Overview",
@@ -952,24 +956,39 @@
       refreshActivity(true).catch(error => say("automationMessage", error.message, "error"));
     }
   }, 5000);
-  let pinExpiry;
-  const readerProof = () => {
-    if ($("readerProof").hidden) return null;
-    const proof = {username:$("readerUser").value.trim(),password:$("readerPassword").value};
-    if (!proof.username || !proof.password) {
-      (!proof.username ? $("readerUser") : $("readerPassword")).focus();
-      throw new Error(t("กรอกชื่อบัญชีและรหัสผ่าน Grimmory เพื่อยืนยันสิทธิ์", "Enter your Grimmory username and password."));
-    }
+  let pinExpiry, readerConfirmation = null, pendingProof = null;
+  const proofDialog = $("readerProofDialog");
+  const closeReaderProof = value => {
+    const resolve = pendingProof;
+    if (!resolve) return;
+    pendingProof = null;
     $("readerPassword").value = "";
-    return proof;
+    if (proofDialog.open) proofDialog.close();
+    resolve(value);
+  };
+  $("cancelReaderProof").onclick = () => closeReaderProof(null);
+  proofDialog.addEventListener("cancel", event => { event.preventDefault(); closeReaderProof(null); });
+  window.addEventListener("hashchange", () => closeReaderProof(null));
+  $("readerProofForm").onsubmit = event => {
+    event.preventDefault();
+    const username = $("readerUser").value.trim(), password = $("readerPassword").value;
+    if (!username || !password) { (!username ? $("readerUser") : $("readerPassword")).focus(); return; }
+    closeReaderProof({username,password});
+  };
+  const readerProof = async () => {
+    if (readerConfirmation === false) return null;
+    if (readerConfirmation !== true) throw new Error(t("โหลดสถานะเครื่องอ่านก่อนทำรายการ", "Load reader status before continuing."));
+    if (pendingProof) throw new Error(t("กำลังรอยืนยันบัญชี", "Account confirmation is already open."));
+    return new Promise(resolve => { pendingProof = resolve; proofDialog.showModal(); $("readerUser").focus(); });
   };
   const loadReaders = async () => {
     const list = $("readerGrants");
+    readerConfirmation = null;
     list.replaceChildren();
     try {
       const data = await request("/local/readers", {headers:headers(),cache:"no-store"});
       if (!sessionToken) return;
-      $("readerProof").hidden = !data.confirmLogin;
+      readerConfirmation = data.confirmLogin === true;
       for (const d of data.devices) {
         const row = node("article","","card");
         const remove = node("button",t("เพิกถอนสิทธิ์", "Revoke"));
@@ -977,7 +996,9 @@
         remove.onclick = async () => {
           if (!confirm(t("เพิกถอนสิทธิ์ ", "Revoke access for ") + d.name + t(" และยกเลิกงานที่รอส่งบน Adapter ", " and cancel pending uploads on the Adapter (") + d.pending + t(" รายการ?", " items)?"))) return;
           try {
-            await request("/local/readers/" + encodeURIComponent(d.id), {method:"DELETE",headers:headers(),body:JSON.stringify(readerProof())});
+            const proof = await readerProof();
+            if (readerConfirmation && !proof) return;
+            await request("/local/readers/" + encodeURIComponent(d.id), {method:"DELETE",headers:headers(),body:JSON.stringify(proof)});
             await loadReaders();
           } catch (e) { say("readerInfo",e.message,"error"); }
         };
@@ -997,7 +1018,8 @@
     work("readerPair",t("กำลังสร้าง…", "Creating…"),async () => {
       $("readerPin").textContent = "";
       try {
-        const proof = readerProof();
+        const proof = await readerProof();
+        if (readerConfirmation && !proof) return;
         const pin = await request("/local/readers/pair",{method:"POST",headers:headers(),body:JSON.stringify(proof)});
         if (!sessionToken) return;
         $("readerPin").textContent = pin.code;

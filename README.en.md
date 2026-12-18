@@ -23,7 +23,9 @@ Upgrade the Adapter first. Back up the SQLite database, encryption key and KORea
 
 #### Pairing
 
-1. Sign in to the Adapter at `/api/grimmlink/v2/local/metadata` and connect the background account once. Open **Devices** and generate a six-digit pairing code. If the browser signed in automatically, confirm the account before pairing or revoking a device.
+1. Sign in to the Adapter at `/api/grimmlink/v2/local/metadata` and connect the background account once. Open **Readers** and generate a six-digit pairing code. If exactly one account is linked, an automatic session can manage its readers. If several accounts are linked, automatic sessions require account confirmation.
+
+   With one linked account, anyone who can access the Adapter UI can generate pairing codes and revoke readers. Restrict Adapter access to a trusted private network.
 2. In KOReader open **GrimmLink → Settings → Connection → Pair Device**. Enter the trusted Adapter address and code within five minutes. A bare IPv4 address uses HTTP port 8085. Prefer HTTPS. Only use HTTP on a trusted private LAN or Tailscale connection.
 3. Check **My Shelves** after switching accounts. Use **Test Connection** to see the Adapter response and the last background Grimmory check independently. In **Auto** mode, only approve a Remote URL belonging to the same Adapter.
 

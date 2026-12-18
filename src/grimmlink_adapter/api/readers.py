@@ -47,6 +47,16 @@ async def manager(session: tuple[str, AdapterSession] = Depends(get_adapter_sess
     return session[1].user_id
 
 
+async def requires_reader_proof(owner: int, session: AdapterSession) -> bool:
+    if session.interactive:
+        return False
+    accounts = await Store.query(
+        "SELECT user_id FROM metadata_accounts WHERE server=? ORDER BY user_id LIMIT 2",
+        (server(),),
+    )
+    return len(accounts) != 1 or accounts[0]["user_id"] != owner
+
+
 async def reader(authorization: str = Header("")) -> dict[str, Any]:
     if not authorization.lower().startswith("bearer "):
         raise HTTPException(401, "Device token required.")
@@ -61,7 +71,7 @@ async def confirmed_manager(
     owner: int = Depends(manager),
     session: tuple[str, AdapterSession] = Depends(get_adapter_session),
 ) -> int:
-    if not session[1].interactive:
+    if await requires_reader_proof(owner, session[1]):
         if not proof:
             raise HTTPException(403, "Sign in explicitly to manage readers.")
         try:
@@ -95,7 +105,7 @@ async def list_devices(
          FROM paired_readers d WHERE server=? AND owner=? ORDER BY created DESC""",
         (server(), owner),
     )
-    return {"devices": rows, "upstream": health(owner), "confirmLogin": not session[1].interactive}
+    return {"devices": rows, "upstream": health(owner), "confirmLogin": await requires_reader_proof(owner, session[1])}
 
 
 @router.delete("/local/readers/{device}")

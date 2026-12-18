@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.1
+
+- Reorganize Readers and Settings, move account confirmation into the management action, and use the sole linked account automatically for pairing and revocation.
+- When only one account is linked, anyone with access to the Adapter UI can pair or revoke readers. Restrict access to a trusted private network.
+
 ## 1.1.0
 
 - Redesign the bilingual Dashboard around account-scoped library and reader activity, with three browser-rendered views, reduced motion, local fonts, light and dark themes, per-library schedules and missing-field sync.
