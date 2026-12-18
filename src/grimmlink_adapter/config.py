@@ -131,6 +131,9 @@ class Settings(BaseSettings):
     )
     METADATA_KEY_FILE: str | None = Field(default=None, description="Encryption key file; defaults beside SQLite. Persist and back up with the database.")
     METADATA_WORKER_ENABLED: bool = True
+    METADATA_BATCH_SIZE: int = Field(default=20, ge=1, le=50)
+    METADATA_BATCH_SECONDS: float = Field(default=5, ge=0.25, le=60)
+    METADATA_CPU_TARGET_PERCENT: int = Field(default=50, ge=10, le=100)
     METADATA_MAX_BOOKS_PER_RUN: int = Field(default=50000, ge=1, le=1000000)
 
     # LAN service discovery for the local metadata UI.

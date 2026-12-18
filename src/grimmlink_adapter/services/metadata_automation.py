@@ -14,6 +14,8 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from pydantic import ValidationError
+
 from grimmlink_adapter.config import settings
 from grimmlink_adapter.models.automation import LibraryPolicy
 from grimmlink_adapter.official.auth import parse_jwt_expiry
@@ -27,6 +29,7 @@ from grimmlink_adapter.official.exceptions import (
 )
 from grimmlink_adapter.opf.parser import OPFError, file_fingerprint
 from grimmlink_adapter.opf.sidecar import InvalidMetadataSidecarError
+from grimmlink_adapter.performance import MetadataPacer, reader_sync_active, record_activity
 from grimmlink_adapter.security.account_locks import credential_refresh_lock
 from grimmlink_adapter.security.metadata_vault import metadata_cipher
 from grimmlink_adapter.services.metadata_planner import (
@@ -48,10 +51,20 @@ from grimmlink_adapter.state.metadata_automation import MetadataAutomationStore 
 logger = logging.getLogger(__name__)
 # Shared with the existing explicit per-file manual endpoints.
 metadata_execution_lock = asyncio.Lock()
-_TRANSIENT_UPSTREAM_STATUSES = {502, 503, 504}
+_TRANSIENT_UPSTREAM_STATUSES = {429, 500, 502, 503, 504}
+_CACHEABLE_STATES = {"updated", "in_sync", "skipped", "no_source", "backfill_required"}
+
+
+def _fresh_scan(state: str | None, observation: dict[str, Any], policy_hash: str) -> bool:
+    return (state in _CACHEABLE_STATES and observation.get("scan_stamp") is not None
+            and observation.get("policy_hash") == policy_hash
+            and 0 <= time.time() - (observation.get("scan_at") or 0) < 86400)
 
 
 def _is_transient_upstream_error(exc: Exception) -> bool:
+    # Identity verification wraps errors from the upstream book detail call.
+    if isinstance(exc, OPFIdentityError) and isinstance(exc.__cause__, Exception):
+        exc = exc.__cause__
     return isinstance(exc, (OfficialTransportError, OfficialTimeoutError)) or (
         isinstance(exc, OfficialBadResponseError) and exc.status_code in _TRANSIENT_UPSTREAM_STATUSES
     )
@@ -170,18 +183,28 @@ def _library_path_id(file: dict[str, Any], book: dict[str, Any], library: dict[s
     return next(iter(ids)) if len(ids) == 1 else None
 
 
-def mapped_book(file: dict[str, Any], book: dict[str, Any], library: dict[str, Any], policy: LibraryPolicy, roots: dict[int, Path]) -> tuple[Path, Path]:
+def mapped_book(
+    file: dict[str, Any], book: dict[str, Any], library: dict[str, Any],
+    policy: LibraryPolicy, roots: dict[int, Path],
+    *, page_roots: dict[int, tuple[PurePosixPath, Path]] | None = None,
+) -> tuple[Path, Path]:
     library_path_id = _library_path_id(file, book, library)
-    mappings = [m for m in policy.mappings if m.libraryPathId == library_path_id]
-    paths = [p for p in library.get("paths", []) if p.get("id") == library_path_id]
-    if len(mappings) != 1 or len(paths) != 1:
+    if library_path_id is None:
         raise MetadataBlocked("library_path_not_mapped")
-    upstream_root = PurePosixPath(paths[0]["path"])
-    upstream_file = PurePosixPath(file["filePath"])
-    relative = upstream_file.relative_to(upstream_root)
+    if page_roots is not None and library_path_id in page_roots:
+        upstream_root, root = page_roots[library_path_id]
+    else:
+        mappings = [m for m in policy.mappings if m.libraryPathId == library_path_id]
+        paths = [p for p in library.get("paths", []) if p.get("id") == library_path_id]
+        if len(mappings) != 1 or len(paths) != 1:
+            raise MetadataBlocked("library_path_not_mapped")
+        upstream_root = PurePosixPath(paths[0]["path"])
+        root = mapped_root(roots[mappings[0].rootIndex], mappings[0].localSubpath)
+        if page_roots is not None:
+            page_roots[library_path_id] = upstream_root, root
+    relative = PurePosixPath(file["filePath"]).relative_to(upstream_root)
     if ".." in relative.parts or not relative.parts:
         raise MetadataBlocked("file_path_escape")
-    root = mapped_root(roots[mappings[0].rootIndex], mappings[0].localSubpath)
     return root, root.joinpath(*relative.parts)
 
 
@@ -191,6 +214,26 @@ def local_book(file: dict[str, Any], book: dict[str, Any], library: dict[str, An
     if not candidate.is_relative_to(root) or not candidate.is_file() or candidate.name != file.get("fileName"):
         raise MetadataBlocked("file_identity_mismatch")
     return candidate
+
+
+def _scan_stamp(
+    book: dict[str, Any], library: dict[str, Any], policy: LibraryPolicy, roots: dict[int, Path],
+    cover: str | None,
+) -> str:
+    """Check file identities and sidecar membership without reading file contents."""
+    parts: list[Any] = [book.get("title"), book.get("metadata"), book.get("addedOn")]
+    for file in [book.get("primaryFile"), *(book.get("alternativeFormats") or [])]:
+        if not isinstance(file, dict) or file.get("folderBased"):
+            continue
+        path = local_book(file, book, library, policy, roots)
+        parts.append([file.get("id"), str(path), file_stamp(path.stat())])
+        for source in source_candidates(path):
+            parts.append([str(source), file_stamp(source.stat())])
+        if cover and Path(cover).is_relative_to(path.parent):
+            image = Path(cover)
+            if image.resolve().is_relative_to(path.parent) and image.is_file():
+                parts.append([cover, file_stamp(image.stat())])
+    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
 
 
 def inspect_sources(
@@ -240,7 +283,7 @@ def inspect_sources(
                 # The worker never uploads covers, so checking their path and stat suffices.
                 cover_stamp = [str(cover), file_stamp(cover.stat())] if cover else None
                 found.append({"file_id": file["id"], "book_path": str(path), "source_path": str(source),
-                              "source": payload, "cover": bool(cover),
+                              "source": payload, "cover": bool(cover), "cover_path": str(cover) if cover else None,
                               "signature": [file["id"], str(path), str(source), revision, stat, cover_stamp]})
             if len(found) > count:
                 break
@@ -256,28 +299,40 @@ def inspect_sources(
     return first
 
 
+def _catalog_path_key(path: Path) -> bytes:
+    # Only used to report files missing from the catalog, never to authorize a write.
+    return hashlib.blake2b(os.fsencode(os.path.normcase(path)), digest_size=16).digest()
+
+
 def remember_book_paths(
-    known: set[Path], books: Iterable[dict[str, Any]], library: dict[str, Any], policy: LibraryPolicy, roots: dict[int, Path],
+    known: set[bytes], books: Iterable[dict[str, Any]], library: dict[str, Any], policy: LibraryPolicy, roots: dict[int, Path],
 ) -> None:
+    page_roots: dict[int, tuple[PurePosixPath, Path]] = {}
     for book in books:
         for file in [book.get("primaryFile"), *(book.get("alternativeFormats") or [])]:
             if isinstance(file, dict) and not file.get("folderBased"):
                 with suppress(ValueError, KeyError, MetadataBlocked):
-                    _, path = mapped_book(file, book, library, policy, roots)
-                    known.add(path)
+                    _, path = mapped_book(file, book, library, policy, roots, page_roots=page_roots)
+                    known.add(_catalog_path_key(path))
 
 
-def pending_sources(known: set[Path], roots: dict[int, Path], policy: LibraryPolicy) -> list[str]:
+def pending_sources(known: set[bytes], roots: dict[int, Path], policy: LibraryPolicy) -> list[str]:
     """Report adjacent sources whose book files have not entered the library yet."""
     pending: list[str] = []
+    pacer = MetadataPacer()
+    scanned = 0
     folders = {mapped_root(roots[mapping.rootIndex], mapping.localSubpath) for mapping in policy.mappings}
     for root in folders:
         for directory, dirs, names in os.walk(root, followlinks=False):
             parent = Path(directory)
             dirs[:] = [name for name in dirs if not (parent / name).is_symlink()]
             for name in names:
+                scanned += 1
+                if scanned % 128 == 0 and (pause := pacer.delay()):
+                    # This read-only traversal runs in a worker thread.
+                    time.sleep(pause)
                 target = parent / name
-                if target.suffix.lower() not in BOOK_SUFFIXES or target in known or target.is_symlink():
+                if target.suffix.lower() not in BOOK_SUFFIXES or _catalog_path_key(target) in known or target.is_symlink():
                     continue
                 try:
                     has_source = any(source.suffix.lower() == ".opf" or read_source(source) is not None
@@ -299,7 +354,11 @@ class MetadataAutomation:
     async def start(self) -> None:
         self.wake = asyncio.Event()
         # Single worker/replica: interrupted writes are reconciled through intent + readback.
-        await Store.execute("UPDATE metadata_runs SET state='queued' WHERE state='running'")
+        await Store.execute(
+            """UPDATE metadata_runs SET state=CASE WHEN cancel_requested=1 THEN 'cancelled' ELSE 'queued' END
+               WHERE server=? AND state='running'""",
+            (server_key(),),
+        )
         if settings.METADATA_WORKER_ENABLED:
             self.task = asyncio.create_task(self.loop(), name="metadata-worker")
 
@@ -449,21 +508,56 @@ class MetadataAutomation:
             with suppress(TimeoutError):
                 await asyncio.wait_for(self.wake.wait(), timeout=0.25 if worked else 5)
 
+    async def schedule_due(self, now: float) -> None:
+        libraries = await Store.query(
+            """SELECT library.library_id,library.owner_id,library.config,library.next_due
+               FROM metadata_libraries AS library
+               JOIN metadata_accounts AS account ON account.server=library.server AND account.user_id=library.owner_id
+               WHERE library.server=? AND account.blocked_reason IS NULL
+               AND json_valid(library.config) AND json_extract(library.config,'$.autoEnabled')=1
+               ORDER BY library.next_due,library.library_id""",
+            (server_key(),),
+        )
+        if not libraries or libraries[0]["next_due"] > now:
+            return
+        active = []
+        for row in libraries:
+            try:
+                policy = LibraryPolicy.model_validate_json(row["config"])
+            except ValidationError:
+                logger.warning("Skipping invalid metadata policy for library %s", row["library_id"])
+                continue
+            active.append((row, policy.intervalSeconds))
+        if not active:
+            return
+        # Persist staggered slots even after downtime. Also leave room between
+        # scans when operators enable libraries in separate requests.
+        spacing = min(interval for _, interval in active) / len(active)
+        offset = 0.0
+        if len(active) > 1:
+            gap = min(60.0, spacing / 2)
+            recent = await Store.query(
+                """SELECT created_at FROM metadata_runs WHERE server=? AND requested_by='auto'
+                   AND library_id!=? AND created_at>? AND created_at<=? ORDER BY created_at DESC LIMIT 1""",
+                (server_key(), active[0][0]["library_id"], now - gap, now),
+            )
+            if recent:
+                offset = max(0.0, recent[0]["created_at"] + gap - now)
+        for index, (row, interval) in enumerate(active):
+            if row["next_due"] > now:
+                break
+            await Store.schedule_auto(
+                server_key(), row["library_id"], row["owner_id"], row["config"], now, interval,
+                defer=offset + index * spacing,
+            )
+
     async def tick(self) -> bool:
         now = time.time()
-        libraries = await Store.query(
-            """SELECT library.* FROM metadata_libraries AS library
-               JOIN metadata_accounts AS account ON account.server=library.server AND account.user_id=library.owner_id
-               WHERE library.server=? AND library.next_due<=? AND account.blocked_reason IS NULL ORDER BY library.next_due""",
-            (server_key(), now),
-        )
-        for row in libraries:
-            policy = LibraryPolicy.model_validate_json(row["config"])
-            if policy.autoEnabled:
-                await Store.enqueue(server_key(), row["library_id"], row["owner_id"], "check", "auto")
-                await Store.execute("UPDATE metadata_libraries SET next_due=? WHERE server=? AND library_id=?", (now + policy.intervalSeconds, server_key(), row["library_id"]))
+        await self.schedule_due(now)
         runs = await Store.query("SELECT * FROM metadata_runs WHERE server=? AND state='queued' AND available_at<=? ORDER BY CASE WHEN requested_by='manual' THEN 0 ELSE 1 END, updated_at LIMIT 1", (server_key(), now))
         if runs:
+            if runs[0]["requested_by"] == "auto" and reader_sync_active():
+                return False
             await self.run(runs[0])
         return bool(runs)
 
@@ -490,6 +584,56 @@ class MetadataAutomation:
         rows = await Store.query("SELECT cancel_requested FROM metadata_runs WHERE id=?", (run_id,))
         return bool(rows and rows[0]["cancel_requested"])
 
+    async def batch_size(self, run: dict[str, Any]) -> int:
+        size = settings.METADATA_BATCH_SIZE
+        if run["requested_by"] == "auto" and size > 5:
+            busy = await Store.query(
+                """SELECT 1 FROM reader_uploads u JOIN paired_readers d ON d.id=u.device
+                   WHERE d.server=? AND u.state='pending' AND u.due<=? LIMIT 1""",
+                (server_key(), int(time.time())),
+            )
+            if busy:
+                return 5
+        return size
+
+    async def unchanged_prefix(
+        self, run: dict[str, Any], result: dict[str, Any], batch: list[dict[str, Any]],
+        library: dict[str, Any], policy: LibraryPolicy, roots: dict[int, Path],
+        deadline: float, pacer: MetadataPacer,
+    ) -> int:
+        """Commit consecutive read-only hits together. Changed books keep individual checkpoints."""
+        candidates = await Store.scan_candidates(server_key(), run["library_id"], [b["id"] for b in batch])
+        policy_hash = hashlib.sha256(policy.model_dump_json().encode()).hexdigest()
+        hits: list[tuple[int, dict[str, Any]]] = []
+        for book in batch:
+            cached = candidates.get(book["id"])
+            if not cached or not _fresh_scan(cached["state"], cached, policy_hash):
+                break
+            if time.monotonic() >= deadline or reader_sync_active():
+                break
+            try:
+                stamp = await asyncio.to_thread(_scan_stamp, book, library, policy, roots, cached["scan_cover"])
+            except (OSError, ValueError, KeyError, MetadataBlocked):
+                # Let the normal per-book path classify and persist the error.
+                break
+            if stamp != cached["scan_stamp"]:
+                break
+            state = "in_sync" if cached["state"] == "updated" else cached["state"]
+            hits.append((book["id"], {"state": state, "title": book.get("title"), "reason": None}))
+            await pacer.checkpoint()
+        if hits:
+            for book_id, snapshot in hits:
+                state = snapshot["state"]
+                result["counts"][state] = result["counts"].get(state, 0) + 1
+                if state == "no_source" and len(result.setdefault("missingMetadata", [])) < 5:
+                    result["missingMetadata"].append({"bookId": book_id, "title": snapshot["title"]})
+            result["unchanged"] = result.get("unchanged", 0) + len(hits)
+            result["checked"] += len(hits)
+            result["position"] += len(hits)
+            await Store.record_run_batch(run["id"], hits, result)
+            record_activity(run["owner_id"], scans=len(hits))
+        return len(hits)
+
     async def run(self, run: dict[str, Any]) -> None:
         prior = json.loads(run["result"])
         # Older workers stored the complete ID list in progress. Rebuild it once in the new table.
@@ -514,28 +658,33 @@ class MetadataAutomation:
             verified_at = time.monotonic()
             async with OfficialGrimmoryClient() as client:
                 library = await client.get_library(run["library_id"], bearer)
+                pacer = MetadataPacer()
                 if not resume:
                     await Store.execute("DELETE FROM metadata_run_books WHERE run_id=?", (run["id"],))
                     await Store.execute("DELETE FROM metadata_run_results WHERE run_id=?", (run["id"],))
                     result["historyComplete"] = True
                     targets = await Store.retry_targets(run["id"])
                     remaining = dict(targets)
-                    snapshot_ids: set[int] = set()
-                    known: set[Path] = set()
+                    # The upstream page iterator already rejects duplicate IDs.
+                    snapshot_ids: list[int] = []
+                    known: set[bytes] = set()
                     total = 0
                     async for page in client.iter_library_book_pages(run["library_id"], bearer):
+                        if run["requested_by"] == "auto" and reader_sync_active():
+                            await asyncio.sleep(0.5)
                         if await self.cancelled(run["id"]):
                             await self.progress(run["id"], result, "cancelled")
                             return
-                        snapshot_ids.update(book["id"] for book in page)
+                        snapshot_ids.extend(book["id"] for book in page)
                         if targets:
                             page = [book for book in page if book["id"] in targets]
                             for book in page:
                                 remaining.pop(book["id"], None)
                         else:
-                            remember_book_paths(known, page, library, policy, roots)
+                            await asyncio.to_thread(remember_book_paths, known, page, library, policy, roots)
                         await Store.add_book_page(run["id"], total, page)
                         total += len(page)
+                        await pacer.checkpoint()
                     if remaining:
                         missing = [{"id": book_id, "title": title, "_retry_missing": True} for book_id, title in remaining.items()]
                         await Store.add_book_page(run["id"], total, missing)
@@ -545,29 +694,49 @@ class MetadataAutomation:
                     if not await Store.reconcile_library_presence(server_key(), run["library_id"], run["id"], snapshot_ids):
                         await self.progress(run["id"], result, "cancelled")
                         return
+                    if run["requested_by"] == "auto":
+                        result["catalogHash"] = hashlib.sha256(json.dumps(sorted(snapshot_ids)).encode()).hexdigest()
+                    del snapshot_ids
                     result.update(total=total, phase="processing", position=0)
                     await self.progress(run["id"], result)
-                batch = await Store.book_batch(run["id"], result["position"], 20)
-                if len(batch) != min(20, result["total"] - result["position"]):
+                size = await self.batch_size(run)
+                batch = await Store.book_batch(run["id"], result["position"], size)
+                if len(batch) != min(size, result["total"] - result["position"]):
                     raise MetadataBlocked("library_snapshot_changed")
+                deadline = time.monotonic() + settings.METADATA_BATCH_SECONDS
+                batch_start = result["position"]
+                if run["requested_by"] == "auto" and run["mode"] == "check" and len(batch) > 1:
+                    skipped = await self.unchanged_prefix(run, result, batch, library, policy, roots, deadline, pacer)
+                    batch = batch[skipped:]
                 for book in batch:
-                    if await self.cancelled(run["id"]):
+                    # A slow NAS stat can consume the entire budget on the first
+                    # cache miss. Always advance one book unless a reader needs it.
+                    if run["requested_by"] == "auto" and (
+                        reader_sync_active() or (result["position"] > batch_start and time.monotonic() >= deadline)
+                    ):
+                        break
+                    result["currentBook"] = {"bookId": book["id"], "title": book.get("title"), "number": result["position"] + 1}
+                    if not await Store.start_book(run["id"], result):
+                        result.pop("currentBook")
                         await self.progress(run["id"], result, "cancelled")
                         return
                     if time.monotonic() - verified_at >= 30:
                         bearer = await self.bearer(run["owner_id"])
                         verified_at = time.monotonic()
-                    result["currentBook"] = {"bookId": book["id"], "title": book.get("title"), "number": result["position"] + 1}
-                    await self.progress(run["id"], result)
                     failure_reason = None
                     try:
                         if book.get("_retry_missing"):
                             raise MetadataBlocked("book_not_in_library")
                         async with metadata_execution_lock:
-                            state = await self.process(client, bearer, row, policy, library, book, run["mode"], run["id"], roots=roots)
+                            state = await self.process(
+                                client, bearer, row, policy, library, book, run["mode"], run["id"],
+                                roots=roots, scan=result if run["requested_by"] == "auto" else None,
+                            )
                     except (OfficialAuthError, OfficialPermissionError):
                         raise
                     except Exception as exc:
+                        if isinstance(exc, OPFIdentityError) and isinstance(exc.__cause__, (OfficialAuthError, OfficialPermissionError)):
+                            raise exc.__cause__ from None
                         if _is_transient_upstream_error(exc):
                             # Preserve the current book position and retry the same durable run.
                             # process() stores a before/after intent before metadata writes and
@@ -587,10 +756,20 @@ class MetadataAutomation:
                     result["counts"][state] = result["counts"].get(state, 0) + 1
                     if state == "no_source" and len(result.setdefault("missingMetadata", [])) < 5:
                         result["missingMetadata"].append({"bookId": book["id"], "title": book.get("title")})
-                    item = await Store.item(server_key(), row["library_id"], book["id"])
-                    snapshot = {"state": state, "title": book.get("title"), "reason": failure_reason or item["result"].get("reason")}
+                    if state == "needs_review" and not failure_reason:
+                        item = await Store.item(server_key(), row["library_id"], book["id"])
+                        failure_reason = item["result"].get("reason")
+                    snapshot = {"state": state, "title": book.get("title"), "reason": failure_reason}
                     result.pop("currentBook", None)
                     await Store.record_run_book(run["id"], book["id"], snapshot, result)
+                    synced = run["mode"] in {"backfill_missing", "backfill_source", "retry"} and state in {
+                        "in_sync", "updated",
+                    }
+                    record_activity(run["owner_id"], scans=1, syncs=int(synced))
+                    # Yield only after the complete book and durable cursor have committed.
+                    await pacer.checkpoint()
+                    if time.monotonic() >= deadline or (run["requested_by"] == "auto" and reader_sync_active()):
+                        break
                     if run["requested_by"] == "auto" and self.wake.is_set() and result["position"] < result["total"]:
                         manual = await Store.query(
                             "SELECT id FROM metadata_runs WHERE server=? AND state='queued' AND requested_by='manual' AND available_at<=? LIMIT 1",
@@ -601,12 +780,16 @@ class MetadataAutomation:
                             return
                 if result["position"] < result["total"]:
                     await self.progress(run["id"], result, "queued")
-                    return  # Yield to other libraries after twenty books.
+                    return
             result["phase"] = "done"
             retryable = any(result["counts"].get(key, 0) for key in ("waiting_stable", "retry_wait", "failed"))
             if (retryable and run["attempts"] < 4) or result.get("waitingForLibrary"):
                 delay = max(policy.settleSeconds, min(900, 30 * 2 ** min(run["attempts"], 5)))
                 await self.retry_run(run["id"], result, delay, rediscover=True)
+            elif run["requested_by"] == "auto" and run["mode"] == "check":
+                quiet = (not retryable and not run["attempts"]
+                         and result.get("unchanged", 0) == result["total"])
+                await Store.finish_auto(run, row["config"], result, policy.intervalSeconds, quiet)
             else:
                 await self.progress(run["id"], result, "completed")
         except (OfficialAuthError, OfficialPermissionError) as exc:
@@ -640,11 +823,25 @@ class MetadataAutomation:
     async def process(
         self, client: OfficialGrimmoryClient, bearer: str, row: dict[str, Any], policy: LibraryPolicy,
         library: dict[str, Any], book: dict[str, Any], mode: str, run_id: str | None = None,
-        *, roots: dict[int, Path] | None = None,
+        *, roots: dict[int, Path] | None = None, scan: dict[str, Any] | None = None,
     ) -> str:
         library_id, book_id = row["library_id"], book["id"]
         item = await Store.item(server_key(), library_id, book_id)
         previous_result = item["result"]
+        observation = item["observation"]
+        policy_hash = hashlib.sha256(policy.model_dump_json().encode()).hexdigest()
+        stamp = None
+        if scan is not None and roots is not None and mode == "check":
+            stamp = await asyncio.to_thread(
+                _scan_stamp, book, library, policy, roots, observation.get("scan_cover"),
+            )
+            # Never bypass unresolved writes, file stabilization or conflicts.
+            previous_state = previous_result.get("state")
+            if (not item["intent"] and _fresh_scan(previous_state, observation, policy_hash)
+                    and observation.get("scan_stamp") == stamp):
+                scan["unchanged"] = scan.get("unchanged", 0) + 1
+                return "in_sync" if previous_state == "updated" else str(previous_state)
+        observation.pop("scan_stamp", None)
         selected = await asyncio.to_thread(inspect_sources, book, library, policy, roots)
         result: dict[str, Any] = {"state": selected["state"], "book_id": book_id, "title": book.get("title"), "cover": "pending" if selected.get("cover") else "none"}
         item["result"] = result
@@ -652,7 +849,12 @@ class MetadataAutomation:
 
         async def finish(state: str) -> str:
             result["state"] = state
-            if state != "no_source" or previous_result != result:
+            if stamp:
+                cover = selected.get("cover_path")
+                if cover == observation.get("scan_cover") and state in _CACHEABLE_STATES:
+                    observation.update(scan_stamp=stamp, scan_at=time.time(), policy_hash=policy_hash)
+                observation["scan_cover"] = cover
+            if stamp or state != "no_source" or previous_result != result:
                 await Store.save_item(server_key(), library_id, book_id, file_id, item)
             return state
 
@@ -660,14 +862,12 @@ class MetadataAutomation:
             result.update(reason=selected.get("reason"))
             return await finish(selected["state"])
         result.update(source=Path(selected["source_path"]).name, revision=selected["revision"], file_id=file_id)
-        observation = item["observation"]
         if observation.get("signature") != selected["signature"]:
             observation.update(signature=selected["signature"], stable_since=time.time())
             return await finish("waiting_stable")
         if time.time() - observation.get("stable_since", time.time()) < policy.settleSeconds:
             return await finish("waiting_stable")
-        policy_hash = hashlib.sha256(policy.model_dump_json().encode()).hexdigest()
-        if (mode == "check" and previous_result.get("revision") == selected["revision"]
+        if (scan is None and mode == "check" and not item["intent"] and previous_result.get("revision") == selected["revision"]
                 and previous_result.get("state") in ("updated", "in_sync", "skipped", "backfill_required")
                 and observation.get("policy_hash") == policy_hash
                 and time.time() - observation.get("verified_at", 0) < 1800):
@@ -692,14 +892,16 @@ class MetadataAutomation:
         current = detail.get("metadata")
         if not isinstance(current, dict):
             raise MetadataBlocked("metadata_lock_state_unavailable")
-        baseline = item["baseline"]
+        # A preview may simulate recovery but must leave pending writes intact.
+        baseline = item["baseline"].copy() if mode == "preview" else item["baseline"]
         # Recover a request that succeeded upstream before this process stopped.
         for field, intent in item["intent"].items():
             if equivalent(field, current.get(field), intent["after"]):
                 baseline[field] = current.get(field)
             elif not equivalent(field, current.get(field), intent["before"]):
                 baseline[field] = intent["before"]
-        item["intent"] = {}
+        if mode != "preview":
+            item["intent"] = {}
         plan = field_plan(selected["source"], current, baseline, policy.fields, mode)
         resolutions = observation.get("resolutions", {})
         if resolutions.get("revision") == selected["revision"]:
@@ -724,7 +926,7 @@ class MetadataAutomation:
             observation["adopted"] = True
             observation.update(policy_hash=policy_hash, verified_at=time.time())
             return await finish("needs_review" if plan["conflicts"] else "skipped" if plan["skipped"] else "in_sync")
-        if not await service._source_file_writes_disabled(bearer):
+        if not await service._source_file_writes_disabled(bearer, propagate_errors=True):
             raise MetadataBlocked("disable_grimmory_file_persistence_and_moves_or_grant_settings_read")
         fresh_roots = await asyncio.to_thread(check_storage, policy)
         book_path = Path(selected["book_path"])
@@ -760,6 +962,8 @@ class MetadataAutomation:
                 baseline[field] = value
                 verified.append(field)
         result["verified"] = verified
+        if verified:
+            record_activity(row["owner_id"], writes=1)
         observation["adopted"] = True
         observation.update(policy_hash=policy_hash, verified_at=time.time())
         # Unverified intent remains available for reconciliation after a partial result.

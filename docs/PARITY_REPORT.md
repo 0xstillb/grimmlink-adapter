@@ -3,7 +3,36 @@
 เอกสารนี้เป็นแบบฟอร์มบันทึกผลจาก `docs/E2E_CHECKLIST.md` ห้ามใส่ password,
 token, refresh token หรือ MD5 key
 
-## Current release and verification status — 2026-11-13
+## P2 working tree verification — 2026-12-17
+
+Local checks on the same two base revisions as P0–P1. P2 has not been installed on the Pi or iReader. Follow the [release checklist](RELEASE_CHECKLIST.md) for hardware and release verification.
+
+| Area | Local evidence |
+| --- | --- |
+| Adapter | 492 tests passed with warnings treated as errors. Ruff passed and mypy checked 72 source files. |
+| Plugin | 415 tests passed. The separate helper run passed all 241 cases included in that total. Lua syntax passed for 60 files. |
+| Progress | A dual-credential update for an already READING PDF called the identity resolver once, down from three calls, and loaded the book once. Mismatched identities returned 401 before book lookup or writes. The first-position test still verifies READING after the write. |
+| Metadata | One raw Bearer authorization for a batch push and pull, down from two. The pull still reads back bookmarks. Paired pulls and requests with only a file ID made zero legacy session requests. |
+| Diagnostics | Synthetic credentials were checked in formatted access logs, exceptions, the plugin console and saved reports. Unexpected failures return a generic HTTP 500 response. |
+
+Call counts use test doubles. They do not measure production latency or Wi-Fi throughput.
+
+## P0–P1 working tree verification — 2026-12-17
+
+Adapter base `85c5c0f` and plugin base `90ae35b` plus uncommitted changes. The running Pi reported 1.0.2. The reader reported 4.0.0. No container replacement or plugin installation was performed. Docker image identity was unavailable without sudo.
+
+| Area | Evidence | Scope |
+| --- | --- | --- |
+| Regression | 487 Adapter tests passed with warnings treated as errors. 412 plugin tests passed, including in-flight page and note edits and the HTTP 409 → manual retry → 202 → 200 sequence. | Local working trees |
+| Pi isolated environment | 121 reader, automation and metadata tests passed. Interrupted a disposable process after queue claim, reopened the database in another process, verified the remaining lease, advanced the test claim and decrypted and delivered once. | Temporary SQLite, simulated delivery. No production process restart. |
+| Concurrent work | 5,000 generated records in 100-book pages. Discovery and first batch took 4.82 s. Worker yielded at 5 books when a reader upload was ready, then proceeded to 25 after delivery. 99 concurrent SQLite reads had p95 21.94 ms. | Pi, synthetic catalog and stubbed per-book writes. |
+| Resource use | Process CPU time divided by elapsed time was 51.7% of one core. Sampled test process RSS went from 84.96 to 86.52 MiB. WAL reached 2,331,952 bytes with a pinned reader. Passive checkpoint after release covered 566 of 566 frames. SQLite quick check returned ok. | Pi, one test run. No guarantee of a hard CPU or memory ceiling. |
+| Live paired metadata | Three HTTP 202 receipts followed by HTTP 200 on polling. A second client read back rating 6 then 8, PDF annotation, edited note, hex color and bookmark details. Direct delete and rating reset restored the original empty active set. | Authorized test on a book with no active metadata. Requests sent through iReader networking using the existing grant, outside the KOReader GUI. Live 1.0.2 dropped notes on create and failed an update with a named color. Verified repair and hex color with a second run. Test history and receipts remain. |
+| Shelf download | Hash endpoint 170 ms. Single verified-download endpoint returned 4,248,895 wire bytes in 430 ms including temporary write. Device sha256sum 120 ms and local copy 50 ms. | iReader LAN, one sample via shell. Timings include command overhead. No book contents returned to workstation. This did not measure KOReader rendering or its Lua checksum speed. |
+| Route recovery | LAN signed probes succeeded on iReader before and after a remote timeout. Both signed routes passed from Windows. Simulated wake, route changes and receipt recovery after client recreation passed. | Live reader Tailscale transition unavailable. Remote URL unset and no active reader tunnel observed. No physical Wi-Fi toggle or app shutdown. |
+| Historical conflicts | Reader pending position and metadata counts were zero. Adapter had three existing conflicts. | Preserved for review. No bulk acknowledgement. |
+
+## Historical release and verification status — 2026-11-13
 
 | Area | Result | Evidence / limits |
 | --- | --- | --- |

@@ -506,12 +506,6 @@ class ProgressService:
             return HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Progress access was denied by Official Grimmory.")
         return HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Official progress service is unavailable.")
 
-    @staticmethod
-    async def _verify_dual_credentials(creds: ClientCredentials) -> None:
-        """Reject a request whose MD5 and Bearer identities differ."""
-        if creds.bearer_token and creds.username and creds.md5_key:
-            await get_official_bearer(creds)
-
     async def get_native_progress(
         self, book_hash: str, creds: ClientCredentials | None = None,
     ) -> dict[str, Any]:
@@ -532,7 +526,6 @@ class ProgressService:
         assert creds is not None
         owner_key = self._owner_key(creds)
         if creds.bearer_token:
-            await self._verify_dual_credentials(creds)
             bearer, book_id, book_file_id, _ = await self._resolve_bearer_book(creds, book_hash)
             owner_key = f"user:{getattr(bearer, 'user_id', '')}"
             prior = await ProgressStateCache.get(owner_key, book_hash)
@@ -589,16 +582,13 @@ class ProgressService:
                     )
                 except OfficialClientError as exc:
                     raise self._upstream_error(exc) from exc
-        verified_bearer: str | None = None
         resolved_bearer: str | None = None
-        resolved_book_id: int | None = snapshot.book_id
         if creds.bearer_token:
-            await self._verify_dual_credentials(creds)
-            verified_bearer = await get_official_bearer(creds)
-            owner_key = f"user:{getattr(verified_bearer, 'user_id', '')}"
+            # The resolver authenticates both credentials before looking up a mapping.
             resolved_bearer, resolved_book_id, resolved_file_id, resolved_format = await self._resolve_bearer_book(
                 creds, snapshot.book_hash, snapshot.book_id,
             )
+            owner_key = f"user:{getattr(resolved_bearer, 'user_id', '')}"
             snapshot.book_id = resolved_book_id
             self._reconcile_identity(snapshot, resolved_file_id, resolved_format)
         else:
@@ -666,29 +656,13 @@ class ProgressService:
                     },
                     **extras,
                 }
-            # A newer manual status must win without requiring a network lookup.
-            if snapshot.is_fixed_page and snapshot.book_id is None and await ProgressStateCache.manual_status_is_newer(
-                owner_key, snapshot.book_hash, snapshot.timestamp_epoch, snapshot.book_id,
-            ):
-                return {
-                    "status": "conflict",
-                    "updated": False,
-                    "conflictDetected": True,
-                    "message": "A newer manual read status is preserved over this progress update.",
-                }
-            # Fixed-page formats (especially PDF) must use the Official app
-            # projection. KOReader may omit bookId while still providing a
-            # verified bookHash; resolve that hash before requiring a numeric ID.
-            if snapshot.book_id is not None or snapshot.format is None or snapshot.is_fixed_page:
-                try:
-                    _, resolved_book_id, resolved_file_id, resolved_format = await self._resolve_bearer_book(
-                        creds, snapshot.book_hash, snapshot.book_id,
-                    )
-                    snapshot.book_id = resolved_book_id
-                    self._reconcile_identity(snapshot, resolved_file_id, resolved_format)
-                except HTTPException:
-                    if snapshot.book_id is not None or snapshot.format is None or snapshot.is_fixed_page:
-                        raise
+            # A hash lookup may identify an initially unknown format as fixed-page.
+            if snapshot.book_id is not None or snapshot.format is None:
+                resolved_bearer, resolved_book_id, resolved_file_id, resolved_format = await self._resolve_bearer_book(
+                    creds, snapshot.book_hash, snapshot.book_id,
+                )
+                snapshot.book_id = resolved_book_id
+                self._reconcile_identity(snapshot, resolved_file_id, resolved_format)
         if await ProgressStateCache.manual_status_is_newer(
             owner_key, snapshot.book_hash, snapshot.timestamp_epoch, snapshot.book_id,
         ):
@@ -699,14 +673,16 @@ class ProgressService:
                 "message": "A newer manual read status is preserved over this progress update.",
             }
         if creds.bearer_token:
-            bearer = resolved_bearer or verified_bearer
+            bearer = resolved_bearer
             if bearer is None or snapshot.book_id is None:
                 raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail="Bearer book mapping is required.")
-            owner_key = f"user:{getattr(bearer, 'user_id', '')}"
             prior = await ProgressStateCache.get(owner_key, snapshot.book_hash)
+            already_started = False
             try:
+                book_data = await self.official_client.get_book_by_id(snapshot.book_id, bearer)
+                already_started = isinstance(book_data, dict) and book_data.get("readStatus") == "READING"
                 current_book = self._book_progress_snapshot(
-                    await self.official_client.get_book_by_id(snapshot.book_id, bearer),
+                    book_data,
                     snapshot.book_hash, snapshot.book_id, snapshot.book_file_id, prior,
                 )
             except OfficialClientError as exc:
@@ -738,7 +714,7 @@ class ProgressService:
                 return conflict
             if snapshot.is_reflowable and not snapshot.cfi and not snapshot.xpointer:
                 raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                     detail="EPUB progress requires a CFI or KOReader XPointer.",
                 )
             has_official_projection = not (
@@ -773,11 +749,12 @@ class ProgressService:
                     status_code=status.HTTP_501_NOT_IMPLEMENTED,
                     detail="This EPUB update contains only a KOReader XPointer; a linked KOSync identity is required.",
                 )
-            read_status = await self._mark_reading_if_started(
-                snapshot.book_id,
-                bearer,
-                (has_official_projection or native_sync == "synced")
-                and (snapshot.current_page is not None or bool(snapshot.native_location)),
+            has_position = (has_official_projection or native_sync == "synced") and (
+                snapshot.current_page is not None or bool(snapshot.native_location)
+            )
+            # Skip only a no-op. Recheck UNREAD after the write before changing status.
+            read_status = "unchanged" if already_started and has_position else await self._mark_reading_if_started(
+                snapshot.book_id, bearer, has_position,
             )
             await ProgressStateCache.put(owner_key, snapshot)
             return {
@@ -798,20 +775,13 @@ class ProgressService:
 
         assert username is not None and md5_key is not None
         if snapshot.is_fixed_page:
-            if snapshot.book_id is None:
+            if snapshot.book_id is None or resolved_bearer is None:
                 raise HTTPException(
                     status_code=status.HTTP_501_NOT_IMPLEMENTED,
                     detail="A verified bookId is required for PDF projection.",
                 )
+            projection_bearer = resolved_bearer
             try:
-                projection_bearer, resolved_book_id, resolved_file_id, resolved_format = await self._resolve_bearer_book(
-                    creds, snapshot.book_hash, snapshot.book_id,
-                )
-                snapshot.book_id = resolved_book_id
-                snapshot.book_file_id = snapshot.book_file_id or resolved_file_id
-                self._reconcile_identity(snapshot, resolved_file_id, resolved_format)
-                if creds.bearer_token:
-                    owner_key = f"user:{getattr(projection_bearer, 'user_id', '')}"
                 prior = await ProgressStateCache.get(owner_key, snapshot.book_hash)
                 current_book = self._book_progress_snapshot(
                     await self.official_client.get_book_by_id(
@@ -869,13 +839,12 @@ class ProgressService:
         read_status = "skipped"
         if snapshot.current_page is not None or snapshot.native_location:
             try:
-                projection_bearer, resolved_book_id, _, _ = await self._resolve_bearer_book(
-                    creds, snapshot.book_hash, snapshot.book_id,
-                )
+                if resolved_bearer is None or snapshot.book_id is None:
+                    resolved_bearer, snapshot.book_id, _, _ = await self._resolve_bearer_book(
+                        creds, snapshot.book_hash, snapshot.book_id,
+                    )
                 read_status = await self._mark_reading_if_started(
-                    resolved_book_id,
-                    projection_bearer,
-                    snapshot.current_page is not None or bool(snapshot.native_location),
+                    snapshot.book_id, resolved_bearer, True,
                 )
             except (HTTPException, OfficialClientError) as exc:
                 logger.warning("Could not resolve EPUB identity for first-progress status: %s", type(exc).__name__)

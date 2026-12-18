@@ -5,18 +5,22 @@ import json
 import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from typing import Any
 
 from fastapi import HTTPException
+from pydantic import TypeAdapter
 
 from grimmlink_adapter.models.grimmlink import (
+    GrimmlinkBookSummary,
     GrimmlinkMetadataSyncRequest,
     GrimmlinkMetadataSyncResults,
+    GrimmlinkShelfSummary,
 )
 from grimmlink_adapter.models.v2 import V2ProgressRequest
 from grimmlink_adapter.official.auth import parse_jwt_expiry
 from grimmlink_adapter.official.exceptions import OfficialClientError
+from grimmlink_adapter.performance import reader_transfer
 from grimmlink_adapter.security.auth_extractor import ClientCredentials
 from grimmlink_adapter.security.metadata_vault import metadata_cipher
 from grimmlink_adapter.services.metadata_automation import MetadataBlocked, metadata_automation
@@ -29,6 +33,16 @@ log = logging.getLogger(__name__)
 _status: dict[tuple[str, int], tuple[str, int]] = {}
 _access: dict[tuple[str, int], tuple[str, float]] = {}
 _locks: dict[tuple[str, int], asyncio.Lock] = {}
+_uploads_ready = asyncio.Event()
+_refresh_ready = asyncio.Event()
+
+
+def notify_upload() -> None:
+    _uploads_ready.set()
+
+
+def notify_refresh() -> None:
+    _refresh_ready.set()
 
 
 def health(owner: int) -> dict[str, Any]:
@@ -68,6 +82,19 @@ async def check_accounts() -> None:
             continue
 
 
+_book_list = TypeAdapter(list[GrimmlinkBookSummary])
+_shelf_list = TypeAdapter(list[GrimmlinkShelfSummary])
+
+
+def _encode_snapshot(items: list[Any] | dict[str, Any], is_book_list: bool) -> bytes:
+    # Serialize directly to UTF-8 without duplicating every book as a Python dict.
+    if isinstance(items, list):
+        raw = _book_list.dump_json(items, exclude_none=True) if is_book_list else _shelf_list.dump_json(items)
+    else:
+        raw = json.dumps(items, ensure_ascii=False, separators=(",", ":")).encode()
+    return metadata_cipher().encrypt(raw)
+
+
 async def refresh() -> None:
     from fastapi import Response
 
@@ -75,10 +102,13 @@ async def refresh() -> None:
 
     now = int(time.time())
     rows = await Store.query(
-        """SELECT owner,kind,shelf FROM reader_cache c WHERE server=? AND requested>? AND checked<=?
+        """SELECT owner,kind,shelf FROM reader_cache c WHERE server=? AND requested>?
+        AND checked<=? AND (requested>=? OR checked<=?)
         AND EXISTS(SELECT 1 FROM paired_readers d WHERE c.server=d.server AND c.owner=d.owner)
-        ORDER BY checked LIMIT 1""",
-        (server(), now - 86400 * 7, now - 90),
+        ORDER BY (requested>=?) DESC, checked LIMIT 1""",
+        # Refresh actively used shelves every 90s. Idle shelves cool down to every
+        # 15 minutes, then stop after a day until the reader requests them again.
+        (server(), now - 86400, now - 90, now - 900, now - 900, now - 900),
     )
     if not rows:
         return
@@ -94,9 +124,7 @@ async def refresh() -> None:
         if kind == "continue":
             data = await continue_reading(Response(), 20, creds)
         elif not shelf:
-            data = [
-                s.model_dump(mode="json") for s in await _shelf_service.list_shelves(kind, creds)
-            ]
+            data = await _shelf_service.list_shelves(kind, creds)
         else:
             changes: dict[str, object] = {}
             _, total, items = await _shelf_service.snapshot_page(
@@ -104,7 +132,7 @@ async def refresh() -> None:
             )
             if total != len(items):
                 raise HTTPException(502, "Incomplete shelf.")
-            data = [b.model_dump(mode="json", exclude_none=True) for b in items]
+            data = items
             revision = changes.get("revision")
     except HTTPException as exc:
         if exc.status_code in (401, 403):
@@ -119,7 +147,7 @@ async def refresh() -> None:
     await Store.execute(
         "UPDATE reader_cache SET payload=?,saved=?,revision=?,book_count=?" + where,
         (
-            metadata_cipher().encrypt(json.dumps(data).encode()),
+            await asyncio.to_thread(_encode_snapshot, data, bool(shelf)),
             int(time.time()),
             revision,
             len(data),
@@ -167,7 +195,11 @@ async def deliver(row: dict[str, Any]) -> dict[str, Any]:
     return batch.model_dump(mode="json")
 
 
-async def replay() -> None:
+def _encode_receipt(result: dict[str, Any]) -> bytes:
+    return metadata_cipher().encrypt(json.dumps(result, default=str).encode())
+
+
+async def replay() -> bool:
     # Short SQLite claim. Never hold the transaction over network I/O.
     now = int(time.time())
     async with get_connection() as db:
@@ -183,7 +215,7 @@ async def replay() -> None:
             )
         )
         if not rows:
-            return
+            return False
         job = dict(rows[0])
         await db.execute("UPDATE reader_uploads SET due=? WHERE seq=?", (now + 180, job["seq"]))
         await db.commit()
@@ -192,63 +224,135 @@ async def replay() -> None:
     state = "pending"
     try:
         async with asyncio.timeout(150):
-            result = await deliver(job)
+            with reader_transfer(job["owner"]):
+                result = await deliver(job)
+        # A receipt must be recoverable before the durable request can be discarded.
+        output = await asyncio.to_thread(_encode_receipt, result)
         state = (
             "conflict"
             if result.get("conflictDetected") or result.get("status") == "conflict"
             else "done"
         )
-        output = metadata_cipher().encrypt(json.dumps(result, default=str).encode())
     except (HTTPException, OfficialClientError) as exc:
         error = exc.status_code or 502
         if error in (401, 403):
             _access.pop((server(), job["owner"]), None)
         if error in (400, 404, 409, 413, 422):
             state = "failed"
-        detail = getattr(exc, "detail", None) or type(exc).__name__
         log.warning(
-            "Reader upload failed kind=%s status=%s detail=%s",
-            job["kind"], error, str(detail).replace("\n", " ")[:240],
+            "Reader upload failed kind=%s status=%s error=%s",
+            job["kind"], error, type(exc).__name__,
         )
     except Exception as exc:
         log.warning("Reader upload deferred (%s)", type(exc).__name__)
         error = 503
     due = int(time.time()) + min(300, 5 * 2 ** min(6, job["attempts"]))
-    await Store.execute(
-        """UPDATE reader_uploads SET state=?,attempts=attempts+1,due=?,result=?,error=?,
-        payload=CASE WHEN ?='done' THEN NULL ELSE payload END WHERE seq=? AND state='pending'""",
-        (state, due, output, error, state, job["seq"]),
-    )
-    if state == "done":
-        await Store.execute(
-            "UPDATE reader_cache SET checked=0 WHERE server=? AND owner=? AND kind='continue'",
-            (server(), job["owner"]),
+    async with get_connection() as db:
+        updated = await db.execute(
+            """UPDATE reader_uploads SET state=?,attempts=attempts+1,due=?,result=?,error=?,
+            payload=CASE WHEN ?='done' THEN NULL ELSE payload END WHERE seq=? AND state='pending'""",
+            (state, due, output, error, state, job["seq"]),
         )
+        refresh_needed = False
+        if updated.rowcount and state == "done" and job["kind"] == "progress":
+            stale = await db.execute(
+                """UPDATE reader_cache SET checked=0 WHERE server=? AND owner=?
+                   AND kind='continue' AND checked!=0""",
+                (server(), job["owner"]),
+            )
+            refresh_needed = stale.rowcount > 0
+        await db.commit()
+    if refresh_needed:
+        notify_refresh()
+    return True
+
+
+async def replay_burst(limit: int = 4) -> int:
+    """Keep per-target ordering and yield between uploads, even during a backlog."""
+    for index in range(limit):
+        if not await replay():
+            return index
+        await asyncio.sleep(0)
+    return limit
+
+
+async def upload_loop() -> None:
+    while True:
+        _uploads_ready.clear()
+        try:
+            if await replay_burst() == 4:
+                await asyncio.sleep(0.15)
+                continue
+        except Exception as exc:
+            log.warning("Reader replay deferred (%s)", type(exc).__name__)
+        # Polling recovers durable retries, including those from before a restart.
+        with suppress(TimeoutError):
+            await asyncio.wait_for(_uploads_ready.wait(), timeout=2)
 
 
 async def prune() -> None:
     now = int(time.time())
-    await Store.execute(
-        "DELETE FROM reader_uploads WHERE state='done' AND due<?", (now - 30 * 86400,)
-    )
+    # Bound each write lock. Keep the newest receipt as a fence if pruning it
+    # would let an earlier failed upload overwrite a later change.
+    for state in ("resolved", "done"):
+        for _ in range(8):
+            async with get_connection() as db:
+                removed = await db.execute(
+                    """DELETE FROM reader_uploads WHERE seq IN (
+                       SELECT u.seq FROM reader_uploads u WHERE u.state=? AND u.due<?
+                       AND (NOT EXISTS (
+                           SELECT 1 FROM reader_uploads f WHERE f.device=u.device
+                           AND f.kind=u.kind AND f.target=u.target AND f.state='failed'
+                           AND f.seq<u.seq
+                       ) OR EXISTS (
+                           SELECT 1 FROM reader_uploads n WHERE n.device=u.device
+                           AND n.kind=u.kind AND n.target=u.target AND n.seq>u.seq
+                       ))
+                       ORDER BY u.due LIMIT 100)""",
+                    (state, now - 30 * 86400),
+                )
+                await db.commit()
+            if removed.rowcount < 100:
+                break
+            await asyncio.sleep(0)
     await Store.execute("DELETE FROM reader_cache WHERE requested<?", (now - 7 * 86400,))
     await Store.execute("DELETE FROM reader_pairing WHERE expires<?", (now,))
+    # PASSIVE stops at active readers/writers. Never truncate a busy WAL.
+    async with get_connection() as db:
+        await db.execute("PRAGMA busy_timeout=0")
+        async with db.execute("PRAGMA wal_checkpoint(PASSIVE)") as cursor:
+            stats = await cursor.fetchone()
+        if stats and stats[1] - stats[2] > 1000:
+            log.warning("Reader maintenance: %s WAL frames outstanding", stats[1] - stats[2])
 
 
-async def loop(work: Callable[[], Awaitable[None]], delay: float) -> None:
+async def loop(work: Callable[[], Awaitable[None]], delay: float, wake: asyncio.Event | None = None) -> None:
     while True:
+        if wake:
+            wake.clear()
         try:
             await work()
         except Exception as exc:
             log.warning("Reader %s deferred (%s)", work.__name__, type(exc).__name__)
-        await asyncio.sleep(delay)
+        if wake:
+            with suppress(TimeoutError):
+                await asyncio.wait_for(wake.wait(), timeout=delay)
+        else:
+            await asyncio.sleep(delay)
 
 
 @asynccontextmanager
 async def workers() -> AsyncIterator[None]:
+    from grimmlink_adapter.services.prose_converter import prose_converter
+
+    global _uploads_ready, _refresh_ready
+    _uploads_ready, _refresh_ready = asyncio.Event(), asyncio.Event()
     tasks = [
-        asyncio.create_task(loop(fn, delay))
-        for fn, delay in ((check_accounts, 30), (refresh, 2), (replay, 2), (prune, 3600))
+        asyncio.create_task(loop(check_accounts, 30), name="reader-health"),
+        asyncio.create_task(loop(refresh, 2, _refresh_ready), name="reader-snapshots"),
+        asyncio.create_task(upload_loop(), name="reader-uploads"),
+        asyncio.create_task(loop(prune, 3600), name="reader-prune"),
+        asyncio.create_task(loop(prose_converter.release_idle_worker, 30), name="reader-prose-idle"),
     ]
     try:
         yield

@@ -15,7 +15,7 @@ Field Mapping Table:
 --------------------
 | Entity | Legacy Field | Internal Normalized Field | Official Grimmory Field | Loss Policy / Notes |
 |---|---|---|---|---|
-| Rating | value / rating (1-10) | rating_value: float | rating: int (1-5) | Converted with deterministic half-up rounding and clamped to 1-5. Source scale & value saved in SQLite history to prevent conversion drift. |
+| Rating | value / rating (1-10 or 1-5) | rating_value: float | rating: int (1-10) | Preserve Grimmory's ten-point scale. |
 | Rating | scale (default 10) | source_scale: int | N/A | Preserved in local SQLite applied history. |
 | Rating | val <= 0 / deleted / reset | is_reset: bool | POST /api/v1/books/reset-personal-rating | Explicit reset; removes personal rating. |
 | Rating | review | review: str | N/A | Dropped upstream (not supported by Official rating endpoint); preserved in SQLite history. |
@@ -30,7 +30,7 @@ Field Mapping Table:
 | Annotation | annotation_id / dedupeKey | local_id / dedupe_key | N/A | Bi-directional remote ID mapping in SQLite. |
 | Annotation | text | text: str | title: str | Mapped to Official bookmark title. |
 | Annotation | note | note: str | notes: str | Mapped to Official bookmark notes. |
-| Annotation | color | color: str | color: str | Directly mapped. |
+| Annotation | color | color: str | color: str | Supported KOReader names map to hex on update. |
 | Annotation | drawer | drawer: str | N/A | Dropped upstream; preserved in SQLite payload_json. |
 | Annotation | style | style: str | N/A | Dropped upstream; preserved in SQLite payload_json. |
 | Annotation | chapter | chapter: str | N/A | Preserved in SQLite payload_json. |
@@ -49,6 +49,8 @@ import hashlib
 import json
 import logging
 import math
+import re
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -76,6 +78,7 @@ from grimmlink_adapter.models.internal import (
 )
 from grimmlink_adapter.official.client import OfficialGrimmoryClient
 from grimmlink_adapter.official.exceptions import OfficialBadResponseError, OfficialTimeoutError
+from grimmlink_adapter.performance import record_activity
 from grimmlink_adapter.security.auth_extractor import ClientCredentials
 from grimmlink_adapter.services.prose_converter import prose_converter
 from grimmlink_adapter.services.request_auth import get_official_bearer
@@ -84,6 +87,16 @@ from grimmlink_adapter.state.cache import MetadataSyncStore
 from grimmlink_adapter.state.outbox import IdempotencyManager, OutboxManager
 
 logger = logging.getLogger(__name__)
+
+
+def _official_color(value: str | None) -> str | None:
+    if not value or re.fullmatch(r"#[0-9a-fA-F]{6}", value):
+        return value or None
+    return {
+        "yellow": "#FFFF00", "red": "#FF0000", "green": "#00FF00", "blue": "#0000FF",
+        "cyan": "#00FFFF", "magenta": "#FF00FF", "orange": "#FFA500", "pink": "#FFC0CB",
+        "purple": "#800080", "gray": "#808080", "black": "#000000", "white": "#FFFFFF",
+    }.get(value.lower())
 
 
 def is_valid_cfi(cfi: str | None) -> bool:
@@ -95,7 +108,7 @@ def is_valid_cfi(cfi: str | None) -> bool:
 
 
 def normalize_rating(raw_rating: float | int | None, source_scale: int = 10) -> float | int | None:
-    """Normalize rating from source scale (1-10 or 1-5) to 1-5 official scale."""
+    """Convert to five stars for display only."""
     if raw_rating is None:
         return None
     try:
@@ -198,10 +211,9 @@ class MetadataService:
             )
         is_reset = explicit_reset or (val is not None and float(val) <= 0)
 
-        norm = normalize_rating(val, scale)
         official_int_rating = (
-            int(math.floor(float(norm) + 0.5))
-            if norm is not None and not is_reset else None
+            max(1, math.floor(float(val) * (10 / scale) + 0.5))
+            if val is not None and not is_reset else None
         )
         return NormalizedRating(
             rating_value=float(val) if val is not None and not is_reset else None,
@@ -435,6 +447,69 @@ class MetadataService:
             unsupported_fields=unsupported,
         )
 
+    @staticmethod
+    async def _resolve_location(
+        item: NormalizedBookmark | NormalizedAnnotation,
+        request: GrimmlinkMetadataSyncRequest,
+        creds: ClientCredentials,
+    ) -> None:
+        if item.deleted or not request.bookHash or not item.pos0 or not item.pos0.startswith("/"):
+            return
+        if (request.fileFormat or "").upper() != "EPUB":
+            return
+        if not item.cfi:
+            item.cfi = await prose_converter.convert(request.bookHash, "xpointer", item.pos0, creds)
+        if not is_valid_cfi(item.cfi):
+            raise HTTPException(502, "Unable to resolve EPUB metadata location.")
+        item.page_number = None
+
+    async def _write_bookmark(
+        self, item: NormalizedBookmark | NormalizedAnnotation, kind: str,
+        payload: dict[str, Any], existing: MetadataDedupeRecord | None,
+        content_hash: str, owner: str, server: str, bearer: str,
+    ) -> int:
+        key = item.dedupe_key or item.local_id
+        book = item.book_id
+        remote_id = await MetadataSyncStore.get_remote_id(owner, book, kind, key)
+        if remote_id is None and existing and not existing.is_deleted:
+            remote_id = existing.official_id
+        # Scope retries to a transition. Reverting A -> B -> A is a new write.
+        previous = existing.synced_at.isoformat() if existing and existing.synced_at else "new"
+
+        def action_key(operation: str) -> str:
+            return self._outbox_key(server, owner, book, kind, key, f"{operation}:{previous}", content_hash)
+
+        if remote_id is not None:
+            if payload.get("notes") is None and existing:
+                payload["notes"] = ""
+            await self._execute_persisted_action(
+                action_type="BOOKMARK_UPDATE", payload={"bookmarkId": remote_id, "bookmark": payload},
+                idempotency_key=action_key(f"update:{remote_id}"), bearer=bearer,
+            )
+            return remote_id
+
+        result = await self._execute_persisted_action(
+            action_type="BOOKMARK_CREATE", payload=payload, idempotency_key=action_key("create"), bearer=bearer,
+        )
+        created = self._result_payload(result)
+        remote_id = int(created.get("id") or 0)
+        if not remote_id:
+            raise RuntimeError("Official bookmark creation succeeded without an id")
+        await MetadataSyncStore.set_remote_mapping(owner, book, kind, item.local_id, remote_id, key)
+
+        # CreateBookMarkRequest ignores notes and color. Confirm the second
+        # request before recording success. A retry reuses the mapped ID.
+        details = {
+            k: payload[k] for k in ("notes", "color")
+            if payload.get(k) and created.get(k) != payload[k]
+        }
+        if details and created.get("status") not in {"ALREADY_EXISTS", "ALREADY_COMMITTED"}:
+            await self._execute_persisted_action(
+                action_type="BOOKMARK_UPDATE", payload={"bookmarkId": remote_id, "bookmark": details},
+                idempotency_key=action_key(f"details:{remote_id}"), bearer=bearer,
+            )
+        return remote_id
+
     async def sync_metadata(
         self,
         request: GrimmlinkMetadataSyncRequest | None,
@@ -476,8 +551,9 @@ class MetadataService:
                 "updatedAt": rating_norm.updated_at,
             })
 
-            existing = await MetadataSyncStore.get_applied_record(owner_key, book_id, "rating", dedupe_key)
-            if existing and existing.content_hash == content_hash and not rating_norm.is_reset:
+            existing = await MetadataSyncStore.get_latest_applied_for_type(owner_key, book_id, "rating")
+            previous = existing.synced_at.isoformat() if existing and existing.synced_at else "new"
+            if existing and existing.content_hash == content_hash and existing.official_value == rating_norm.official_rating:
                 results_rating = GrimmlinkItemResult(
                     type="RATING", dedupeKey=dedupe_key, status="DUPLICATE", id=f"rating-{book_id}",
                 )
@@ -485,7 +561,7 @@ class MetadataService:
             else:
                 if rating_norm.is_reset:
                     action_key = self._outbox_key(
-                        server, owner_key, book_id, "rating", dedupe_key, "reset", content_hash
+                        server, owner_key, book_id, "rating", dedupe_key, f"reset:{previous}", content_hash
                     )
                     await self._execute_persisted_action(
                         action_type="RATING_RESET",
@@ -520,7 +596,7 @@ class MetadataService:
                 else:
                     assert rating_norm.official_rating is not None
                     action_key = self._outbox_key(
-                        server, owner_key, book_id, "rating", dedupe_key, "update", content_hash
+                        server, owner_key, book_id, "rating", dedupe_key, f"update:{previous}", content_hash
                     )
                     await self._execute_persisted_action(
                         action_type="RATING_UPDATE",
@@ -555,6 +631,7 @@ class MetadataService:
         # 2. Process Bookmarks
         for bm_item in request.bookmarks:
             bm = self._normalize_bookmark_input(bm_item, book_id)
+            await self._resolve_location(bm, request, creds)
             content_hash = compute_content_hash("bookmark", {
                 "title": bm.title, "notes": bm.notes, "chapter": bm.chapter,
                 "page": bm.page_number, "cfi": bm.cfi, "pos0": bm.pos0,
@@ -607,47 +684,16 @@ class MetadataService:
                     )
                     skipped_count += 1
                 else:
-                    remote_id = await MetadataSyncStore.get_remote_id(
-                        owner_key, book_id, "bookmark", bm.dedupe_key or bm.local_id
-                    )
                     payload: dict[str, Any] = {
                         "bookId": book_id,
-                        "title": bm.title or "Bookmark",
-                        "notes": bm.notes,
+                        "title": (bm.title or "Bookmark")[:255],
+                        "notes": bm.notes[:2000] if bm.notes else None,
                         "pageNumber": bm.page_number,
                         "cfi": bm.cfi,
                     }
-                    if remote_id is not None:
-                        action_key = self._outbox_key(
-                            server, owner_key, book_id, "bookmark",
-                            bm.dedupe_key or bm.local_id, "update", content_hash,
-                        )
-                        await self._execute_persisted_action(
-                            action_type="BOOKMARK_UPDATE",
-                            payload={"bookmarkId": remote_id, "bookmark": payload},
-                            idempotency_key=action_key,
-                            bearer=bearer,
-                        )
-                    else:
-                        action_key = self._outbox_key(
-                            server, owner_key, book_id, "bookmark",
-                            bm.dedupe_key or bm.local_id, "create", content_hash,
-                        )
-                        result = await self._execute_persisted_action(
-                            action_type="BOOKMARK_CREATE",
-                            payload=payload,
-                            idempotency_key=action_key,
-                            bearer=bearer,
-                        )
-                        resp = self._result_payload(result)
-                        remote_id = int(resp.get("id") or 0)
-                        if not remote_id:
-                            raise RuntimeError("Official bookmark creation succeeded without an id")
-                        await MetadataSyncStore.set_remote_mapping(
-                            owner_key, book_id, "bookmark", bm.local_id, remote_id,
-                            bm.dedupe_key or bm.local_id,
-                        )
-
+                    remote_id = await self._write_bookmark(
+                        bm, "bookmark", payload, existing, content_hash, owner_key, server, bearer
+                    )
                     raw_json = json.dumps({
                         "title": bm.title, "notes": bm.notes, "chapter": bm.chapter,
                         "page": bm.page_number, "cfi": bm.cfi, "pos0": bm.pos0, "pos1": bm.pos1,
@@ -675,6 +721,7 @@ class MetadataService:
         # 3. Process Annotations
         for ann_item in request.annotations:
             ann = self._normalize_annotation_input(ann_item, book_id)
+            await self._resolve_location(ann, request, creds)
             content_hash = compute_content_hash("annotation", {
                 "type": ann.type, "text": ann.text, "note": ann.note,
                 "color": ann.color, "drawer": ann.drawer, "style": ann.style,
@@ -727,48 +774,17 @@ class MetadataService:
                     )
                     skipped_count += 1
                 else:
-                    remote_id = await MetadataSyncStore.get_remote_id(
-                        owner_key, book_id, "annotation", ann.dedupe_key or ann.local_id
-                    )
                     payload = {
                         "bookId": book_id,
-                        "title": ann.text or ann.note or "Highlight",
-                        "notes": ann.note or ann.text,
-                        "color": ann.color,
+                        "title": (ann.text or ann.note or "Highlight")[:255],
+                        "notes": ann.note[:2000] if ann.note else None,
+                        "color": _official_color(ann.color),
                         "pageNumber": ann.page_number,
                         "cfi": ann.cfi,
                     }
-                    if remote_id is not None:
-                        action_key = self._outbox_key(
-                            server, owner_key, book_id, "annotation",
-                            ann.dedupe_key or ann.local_id, "update", content_hash,
-                        )
-                        await self._execute_persisted_action(
-                            action_type="BOOKMARK_UPDATE",
-                            payload={"bookmarkId": remote_id, "bookmark": payload},
-                            idempotency_key=action_key,
-                            bearer=bearer,
-                        )
-                    else:
-                        action_key = self._outbox_key(
-                            server, owner_key, book_id, "annotation",
-                            ann.dedupe_key or ann.local_id, "create", content_hash,
-                        )
-                        result = await self._execute_persisted_action(
-                            action_type="BOOKMARK_CREATE",
-                            payload=payload,
-                            idempotency_key=action_key,
-                            bearer=bearer,
-                        )
-                        resp = self._result_payload(result)
-                        remote_id = int(resp.get("id") or 0)
-                        if not remote_id:
-                            raise RuntimeError("Official annotation creation succeeded without an id")
-                        await MetadataSyncStore.set_remote_mapping(
-                            owner_key, book_id, "annotation", ann.local_id, remote_id,
-                            ann.dedupe_key or ann.local_id,
-                        )
-
+                    remote_id = await self._write_bookmark(
+                        ann, "annotation", payload, existing, content_hash, owner_key, server, bearer
+                    )
                     raw_json = json.dumps({
                         "type": ann.type, "text": ann.text, "note": ann.note, "color": ann.color,
                         "drawer": ann.drawer, "style": ann.style, "chapter": ann.chapter,
@@ -794,6 +810,7 @@ class MetadataService:
                     )
                     applied_count += 1
 
+        record_activity(getattr(bearer, "user_id", None), syncs=1, writes=applied_count)
         results_obj = GrimmlinkMetadataSyncResults(
             rating=results_rating,
             annotations=results_annotations,
@@ -860,13 +877,9 @@ class MetadataService:
         # 1. Rating Pull
         if type_filter in (None, "rating"):
             official_rating = await self.official_client.get_personal_rating(resolved_book_id, bearer)
-            last_applied = await MetadataSyncStore.get_applied_record(
-                owner_key, resolved_book_id, "rating", f"rating:{resolved_book_id}:koreader"
+            last_applied = await MetadataSyncStore.get_latest_applied_for_type(
+                owner_key, resolved_book_id, "rating"
             )
-            if last_applied is None:
-                last_applied = await MetadataSyncStore.get_latest_applied_for_type(
-                    owner_key, resolved_book_id, "rating"
-                )
             if official_rating is not None and official_rating > 0:
                 remote_changed = bool(
                     last_applied is None
@@ -893,7 +906,7 @@ class MetadataService:
                         if ret_val.is_integer():
                             ret_val = int(ret_val)
                     else:
-                        ret_val = official_rating * 2
+                        ret_val = official_rating
 
                     now_iso = datetime.now(UTC).isoformat()
                     updated_at_val = (
@@ -978,11 +991,32 @@ class MetadataService:
                         for official_name, local_name in field_map.items()
                         if official_name in obm
                     }
-                    remote_changed = any(
-                        payload_dict.get(key) != value
-                        for key, value in supported_payload.items()
-                    )
-                    payload_dict.update(supported_payload)
+                    # Compare the web representation, preserving full KOReader
+                    # text, native colors and empty fields when it is unchanged.
+                    annotation = rec.item_type == "annotation"
+                    title_key = "text" if annotation else "title"
+                    note_key = "note" if annotation else "notes"
+                    title = payload_dict.get(title_key)
+                    if not title:
+                        title = (payload_dict.get("note") or "Highlight") if annotation else "Bookmark"
+                    projection = {
+                        title_key: title[:255],
+                        note_key: (payload_dict.get(note_key) or "")[:2000],
+                        "color": _official_color(payload_dict.get("color")),
+                    }
+                    remote_changed = False
+                    previous_cfi = payload_dict.get("cfi")
+                    for key, value in supported_payload.items():
+                        if key == note_key and not value:
+                            value = ""
+                        if value != projection.get(key, payload_dict.get(key)):
+                            payload_dict[key] = value
+                            remote_changed = True
+                    if payload_dict.get("cfi") and previous_cfi != payload_dict["cfi"]:
+                        # A web page move invalidates the previous native locator.
+                        payload_dict.pop("pos0", None)
+                        payload_dict.pop("pos1", None)
+                        payload_dict.pop("location", None)
                     if not remote_changed and device_id and rec.device_id == device_id:
                         continue
                     if (
@@ -1075,37 +1109,10 @@ class MetadataService:
                             )
                         )
 
-            # A mapped record missing from Official is a confirmed remote deletion.
-            history_type = type_filter if type_filter in ("bookmark", "annotation") else None
-            active_history = await MetadataSyncStore.list_applied_history(
-                owner_key, resolved_book_id, limit=100_000, item_type=history_type
-            )
-            for rec in active_history:
-                if rec.item_type not in ("bookmark", "annotation") or rec.official_id is None:
-                    continue
-                if rec.official_id in official_ids:
-                    continue
-                remote_deleted_records.append(rec)
-                items.append(
-                    GrimmlinkMetadataPullItem(
-                        id=rec.dedupe_key,
-                        type=rec.item_type,
-                        bookId=resolved_book_id,
-                        bookFileId=book_file_id,
-                        dedupeKey=rec.dedupe_key,
-                        contentHash=rec.content_hash,
-                        payload={"deleted": True},
-                        device="Grimmory Web",
-                        updatedAt=datetime.now(UTC).isoformat(),
-                    )
-                )
-
-            # Keep tombstones replayable for every reader and for failed pulls.
-            # The cursor belongs to the reader; marking history deleted is not
-            # an acknowledgement that all readers have applied the deletion.
-            deleted_history = await MetadataSyncStore.list_applied_history(
-                owner_key, resolved_book_id, limit=100_000,
-                item_type=history_type, deleted_only=True,
+            # A missing mapping is a new deletion. Earlier deletions remain replayable
+            # until the requesting reader's own cursor acknowledges them.
+            candidates = await MetadataSyncStore.deletion_candidates(
+                owner_key, resolved_book_id, official_ids, type_filter
             )
             try:
                 cursor_time = datetime.fromisoformat(effective_cursor.replace("Z", "+00:00")) if effective_cursor else None
@@ -1113,14 +1120,16 @@ class MetadataService:
                     cursor_time = cursor_time.replace(tzinfo=UTC)
             except ValueError:
                 cursor_time = None
-            for rec in deleted_history:
-                if rec.item_type not in ("bookmark", "annotation"):
-                    continue
-                deleted_at = rec.synced_at
-                if deleted_at.tzinfo is None:
-                    deleted_at = deleted_at.replace(tzinfo=UTC)
-                if cursor_time and deleted_at <= cursor_time:
-                    continue
+            for rec in candidates:
+                if rec.is_deleted:
+                    deleted_at = rec.synced_at
+                    if deleted_at.tzinfo is None:
+                        deleted_at = deleted_at.replace(tzinfo=UTC)
+                    if cursor_time and deleted_at <= cursor_time:
+                        continue
+                else:
+                    remote_deleted_records.append(rec)
+                    deleted_at = datetime.now(UTC)
                 items.append(GrimmlinkMetadataPullItem(
                     id=rec.dedupe_key, type=rec.item_type, bookId=resolved_book_id,
                     bookFileId=book_file_id, dedupeKey=rec.dedupe_key,
@@ -1163,10 +1172,7 @@ class MetadataService:
             )
         else:
             next_cursor = datetime.now(UTC).isoformat()
-            for rec in remote_deleted_records:
-                await MetadataSyncStore.mark_applied_deleted(
-                    owner_key, resolved_book_id, rec.item_type, rec.dedupe_key
-                )
+            await MetadataSyncStore.confirm_remote_deletions(remote_deleted_records, next_cursor)
         await MetadataSyncStore.set_scoped_cursor(
             server, owner_key, resolved_book_id, file_scope, cursor_type_key, next_cursor
         )
@@ -1188,9 +1194,12 @@ class MetadataService:
         creds: ClientCredentials | None = None,
     ) -> GrimmlinkMetadataBatchResponse:
         """Handle metadata batch sync push followed by pull."""
+        if request is not None and creds is not None:
+            # Keep the verified identity local to this batch, including CFI conversions.
+            creds = replace(creds, bearer_token=await get_official_bearer(creds))
         push_resp = await self.sync_metadata(request, creds)
         pull_resp = await self.pull_metadata(
-            book_id=request.bookId if request else None,
+            book_id=push_resp.bookId,
             book_hash=request.bookHash if request else None,
             book_file_id=request.bookFileId if request else None,
             since=request.since if request else None,

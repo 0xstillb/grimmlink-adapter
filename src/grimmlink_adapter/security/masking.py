@@ -9,28 +9,23 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-# Regular expressions targeting sensitive patterns in text/JSON
+_FIELD = (
+    r"password|(?:device|access|refresh|session|bearer)?[_-]?token|secret|key|md5_key|auth_key|"
+    r"x[_-]auth[_-](?:key|user)|x-api-key|x[_-]reader[_-](?:proof|nonce)|pair(?:ing)?[_-]?code"
+)
+# Handle quoted JSON and repr(dict) values, including escaped quotes and spaces.
 SENSITIVE_PATTERNS = [
     (re.compile(r"\bglr_[A-Za-z0-9_-]{32,}"), "[REDACTED]"),
-    # Authorization header (Bearer / Basic)
-    (re.compile(r"(Authorization\s*[:=]\s*(?:Bearer|Basic)\s+)[^\s,'\"]+", re.IGNORECASE), r"\1[REDACTED]"),
-    # GrimmLink MD5 key header
-    (re.compile(r"((?:x-auth-key|auth_key|x_auth_key)\s*[:=]\s*)[^\s,'\"]+", re.IGNORECASE), r"\1[REDACTED]"),
-    # JSON password, token fields (snake_case and camelCase)
+    (re.compile(r"(https?://)[^/\s@]+@", re.I), r"\1[REDACTED]@"),
+    (re.compile(r"""(\bcode['"]?\s*[:=]\s*['"]?)\d{6}\b""", re.I), r"\1[REDACTED]"),
+    (re.compile(r"(\b(?:Bearer|Basic)\s+)[^\s,'\"]+", re.I), r"\1[REDACTED]"),
+    (re.compile(r"""(\b(?:set-)?cookie['"]?\s*[:=]\s*)[^\r\n]+""", re.I), r"\1[REDACTED]"),
     (
         re.compile(
-            r'("(?:password|device_token|deviceToken|access_token|accessToken|refresh_token|refreshToken|token|secret|key|md5_key|x-auth-key)"\s*:\s*")[^"]+(")',
-            re.IGNORECASE,
+            rf"""(\b(?:{_FIELD})['"]?\s*[:=]\s*)(?:(["'])(?:\\.|(?!\2)[^\\\r\n])*(?:\2|$)|[^\s&,'"]+)""",
+            re.I | re.M,
         ),
-        r'\1[REDACTED]\2',
-    ),
-    # Key-value pairs in query strings or strings (e.g. password=xyz)
-    (
-        re.compile(
-            r"((?:password|device_token|deviceToken|access_token|accessToken|refresh_token|refreshToken|token|secret|key|x-auth-key|x_auth_key)\s*=\s*)[^\s&,'\"]+",
-            re.IGNORECASE,
-        ),
-        r"\1[REDACTED]",
+        r"\1\2[REDACTED]\2",
     ),
     # 32-character hexadecimal MD5 auth tokens if preceded by key-like indicators
     (
@@ -46,6 +41,9 @@ SENSITIVE_HEADER_KEYS = frozenset({
     "set-cookie",
     "x-api-key",
     "proxy-authorization",
+    "x-reader-proof",
+    "x-reader-nonce",
+    "x-auth-user",
 })
 
 
@@ -79,6 +77,15 @@ def mask_secret(text: str) -> str:
     return result
 
 
+_PRIVATE_PATH = re.compile(r"(/device/(?:route|receipts)/|/progress/)[^/?\s{}]+")
+_URL_QUERY = re.compile(r"""(https?://[^\s?'"]+)\?[^\s'"]+""", re.I)
+
+
+def _safe_log_text(text: str) -> str:
+    text = _URL_QUERY.sub(r"\1?[REDACTED]", text)
+    return mask_secret(_PRIVATE_PATH.sub(r"\1[REDACTED]", text))
+
+
 class SecretMaskingFilter(logging.Filter):
     """Logging filter that scrubs sensitive credentials from all log records.
 
@@ -88,13 +95,21 @@ class SecretMaskingFilter(logging.Filter):
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
+        if record.exc_info:
+            record.exc_text = _safe_log_text(logging.Formatter().formatException(record.exc_info))
+            record.exc_info = None
+        if record.name == "uvicorn.access" and isinstance(record.args, tuple) and len(record.args) == 5:
+            # AccessFormatter unpacks this tuple, including the numeric status code.
+            client, method, path, version, code = record.args
+            record.args = (client, method, _safe_log_text(str(path).partition("?")[0]), version, code)
+            return True
         try:
             formatted = record.getMessage()
         except Exception:
             # Fallback in case argument formatting fails
             formatted = f"{record.msg} args={record.args}"
 
-        record.msg = mask_secret(formatted)
+        record.msg = _safe_log_text(formatted)
         record.args = ()
         return True
 
@@ -105,13 +120,11 @@ def setup_secure_logging(level_name: str = "INFO") -> None:
     root_logger = logging.getLogger()
     root_logger.setLevel(numeric_level)
 
-    # Attach masking filter to root
     masking_filter = SecretMaskingFilter()
-    root_logger.addFilter(masking_filter)
-
-    # Attach to existing handlers
-    for handler in root_logger.handlers:
-        handler.addFilter(masking_filter)
+    # Uvicorn uses its own handlers and can disable propagation to the root.
+    for target in (logging.getLogger("uvicorn.access"), logging.getLogger("uvicorn.error"), *root_logger.handlers):
+        if not any(isinstance(f, SecretMaskingFilter) for f in target.filters):
+            target.addFilter(masking_filter)
 
     # Ensure at least one stdout handler exists
     if not root_logger.handlers:

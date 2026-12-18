@@ -8,7 +8,9 @@ import json
 import logging
 import os
 import tempfile
+import time
 from collections import OrderedDict
+from contextlib import suppress
 from pathlib import Path
 
 from fastapi import HTTPException
@@ -31,6 +33,7 @@ class ProseConverter:
     def __init__(self) -> None:
         self._lock = asyncio.Lock()
         self._worker: asyncio.subprocess.Process | None = None
+        self._last_used = 0.0
         self._directory: tempfile.TemporaryDirectory[str] | None = None
         self._files: OrderedDict[tuple[str, int, int], tuple[Path, int]] = OrderedDict()
 
@@ -49,6 +52,30 @@ class ProseConverter:
             stderr=asyncio.subprocess.DEVNULL,
         )
         return self._worker
+
+    async def _stop_worker(self) -> None:
+        worker, self._worker = self._worker, None
+        if worker is not None and worker.returncode is None:
+            with suppress(ProcessLookupError):
+                worker.kill()
+            await worker.wait()
+
+    async def release_idle_worker(self) -> None:
+        """Free Node and its parsed book while keeping the bounded on-disk cache."""
+        if self._worker is None or self._lock.locked():
+            return
+        async with self._lock:
+            if time.monotonic() - self._last_used >= 120:
+                await self._stop_worker()
+
+    async def aclose(self) -> None:
+        """Release the child process before removing its cached EPUB files."""
+        async with self._lock:
+            await self._stop_worker()
+            self._files.clear()
+            if self._directory is not None:
+                await asyncio.to_thread(self._directory.cleanup)
+                self._directory = None
 
     async def _download(self, book_hash: str, creds: ClientCredentials) -> Path:
         bearer, book_id, file_id, book_format = await ProgressService._resolve_bearer_book(
@@ -127,13 +154,18 @@ class ProseConverter:
                             self._files.pop(cache_key)
                             cached_path.unlink(missing_ok=True)
                             break
+            except asyncio.CancelledError:
+                # A late reply must never become the next book's reading position.
+                await self._stop_worker()
+                raise
             except (OSError, ValueError, HTTPException, OfficialClientError) as exc:
                 logger.warning("Prose conversion unavailable: %s",
                                str(exc) if isinstance(exc, ConversionUnavailable) else type(exc).__name__)
                 reset_worker = isinstance(exc, (TimeoutError, BrokenPipeError, json.JSONDecodeError))
-            if reset_worker and self._worker is not None and self._worker.returncode is None:
-                self._worker.kill()
-                await self._worker.wait()
+            finally:
+                self._last_used = time.monotonic()
+            if reset_worker:
+                await self._stop_worker()
             if self._worker is not None and self._worker.returncode is not None:
                 self._worker = None
             return None

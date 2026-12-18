@@ -87,6 +87,29 @@ async def test_bulk_official_lookup_preserves_scope_latest_and_deleted_records()
     assert await MetadataSyncStore.get_applied_by_official_ids("user-a", 10, set()) == {}
 
 
+@pytest.mark.asyncio
+async def test_deletion_scan_excludes_existing_and_protects_replaced_mapping() -> None:
+    async with get_connection() as conn:
+        await conn.executemany(
+            """INSERT INTO metadata_applied_history
+               (owner_key,book_id,item_type,dedupe_key,content_hash,official_id,synced_at)
+               VALUES ('owner',42,?,?,?,?,'2026-01-01 00:00:00')""",
+            [("bookmark", "kept", "one", 1), ("annotation", "gone", "two", 2),
+             ("bookmark", "changed", "three", 3), ("rating", "rating", "four", 4)],
+        )
+        await conn.commit()
+    pending = await MetadataSyncStore.deletion_candidates("owner", 42, {1}, None)
+    assert {r.dedupe_key for r in pending} == {"gone", "changed"}
+    async with get_connection() as conn:
+        await conn.execute("UPDATE metadata_applied_history SET official_id=5 WHERE dedupe_key='changed'")
+        await conn.commit()
+    await MetadataSyncStore.confirm_remote_deletions(pending, "2026-01-02T00:00:00Z")
+    saved = await MetadataSyncStore.get_applied_record("owner", 42, "bookmark", "changed")
+    assert saved and saved.official_id == 5 and not saved.is_deleted
+    gone = await MetadataSyncStore.get_applied_record("owner", 42, "annotation", "gone")
+    assert gone and gone.is_deleted
+
+
 def test_rating_normalization_helper() -> None:
     # 1-10 scale maps to 1-5
     assert normalize_rating(10, source_scale=10) == 5
@@ -97,10 +120,10 @@ def test_rating_normalization_helper() -> None:
     assert normalize_rating(9.0, source_scale=10) == 4.5
     assert MetadataService()._normalize_rating_input(
         GrimmlinkRatingPayload(value=5.0, scale=10), 1
-    ).official_rating == 3
+    ).official_rating == 5
     assert MetadataService()._normalize_rating_input(
         GrimmlinkRatingPayload(value=9.0, scale=10), 1
-    ).official_rating == 5
+    ).official_rating == 9
     assert normalize_rating(0, source_scale=10) is None  # Reset
     assert normalize_rating(-1, source_scale=10) is None  # Reset
 
@@ -122,12 +145,12 @@ async def test_rating_conversion_and_reset(
     client = OfficialGrimmoryClient()
     client.update_personal_rating = AsyncMock(return_value={})  # type: ignore[method-assign]
     client.reset_personal_rating = AsyncMock(return_value=None)  # type: ignore[method-assign]
-    client.get_personal_rating = AsyncMock(return_value=4)  # type: ignore[method-assign]
+    client.get_personal_rating = AsyncMock(return_value=7)  # type: ignore[method-assign]
     client.get_bookmarks_for_book = AsyncMock(return_value=[])  # type: ignore[method-assign]
 
     service = MetadataService(official_client=client)
 
-    # Push rating 7 (scale 10) -> maps to 4/5 on Official
+    # Push rating 7 (scale 10) -> remains 7/10 on Official
     req = GrimmlinkMetadataSyncRequest(
         bookId=10,
         rating=GrimmlinkRatingPayload(value=7, scale=10, dedupeKey="rating:10:koreader"),
@@ -138,7 +161,7 @@ async def test_rating_conversion_and_reset(
     assert resp.results is not None
     assert resp.results.rating is not None
     assert resp.results.rating.status == "SUCCESS"
-    client.update_personal_rating.assert_awaited_once_with(10, 4, verified_bearer)
+    client.update_personal_rating.assert_awaited_once_with(10, 7, verified_bearer)
 
     # Pull rating: prevent conversion drift!
     # Official has 4. Without drift prevention, 4 * 2 = 8 (drifted from 7).
@@ -178,6 +201,7 @@ async def test_duplicate_bookmark_deduplication(
     )
     client = OfficialGrimmoryClient()
     client.create_bookmark = AsyncMock(return_value={"id": 101, "bookId": 10})  # type: ignore[method-assign]
+    client.update_bookmark = AsyncMock(return_value={})  # type: ignore[method-assign]
     client.get_bookmarks_for_book = AsyncMock(return_value=[])  # type: ignore[method-assign]
     service = MetadataService(official_client=client)
 
@@ -283,6 +307,7 @@ async def test_unsupported_annotation_fields_never_corrupt_location(
     )
     client = OfficialGrimmoryClient()
     client.create_bookmark = AsyncMock(return_value={"id": 303, "bookId": 15})  # type: ignore[method-assign]
+    client.update_bookmark = AsyncMock(return_value={})  # type: ignore[method-assign]
     client.get_bookmarks_for_book = AsyncMock(return_value=[])  # type: ignore[method-assign]
     service = MetadataService(official_client=client)
 
@@ -314,6 +339,9 @@ async def test_unsupported_annotation_fields_never_corrupt_location(
     assert call_payload["title"] == "A famous quote"
     assert call_payload["notes"] == "User note"
     assert call_payload["color"] == "#FFEB3B"
+    client.update_bookmark.assert_awaited_once_with(
+        303, {"notes": "User note", "color": "#FFEB3B"}, verified_bearer
+    )
     assert call_payload["pageNumber"] == 500
     # Crucial invariant: cfi must NOT be populated with raw XPointer!
     assert call_payload["cfi"] is None
@@ -496,14 +524,13 @@ async def test_batch_sync_end_to_end(
     mock_creds: ClientCredentials, verified_bearer: VerifiedBearer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """End-to-end metadata batch sync: push and pull in one roundtrip."""
-    monkeypatch.setattr(
-        "grimmlink_adapter.services.metadata_service.get_official_bearer",
-        AsyncMock(return_value=verified_bearer),
-    )
+    verify = AsyncMock(return_value=SimpleNamespace(userId=verified_bearer.user_id))
+    monkeypatch.setattr("grimmlink_adapter.services.request_auth.AuthService.authorize_client", verify)
+    mock_creds = ClientCredentials(bearer_token=str(verified_bearer))
     client = OfficialGrimmoryClient()
     client.update_personal_rating = AsyncMock(return_value={})  # type: ignore[method-assign]
     client.create_bookmark = AsyncMock(return_value={"id": 777})  # type: ignore[method-assign]
-    client.get_personal_rating = AsyncMock(return_value=4)  # type: ignore[method-assign]
+    client.get_personal_rating = AsyncMock(return_value=8)  # type: ignore[method-assign]
     client.get_bookmarks_for_book = AsyncMock(return_value=[{"id": 777, "title": "Batch BM"}])  # type: ignore[method-assign]
 
     service = MetadataService(official_client=client)
@@ -516,6 +543,8 @@ async def test_batch_sync_end_to_end(
     )
 
     batch_resp = await service.sync_metadata_batch(req, creds=mock_creds)
+    verify.assert_awaited_once()
+    client.get_bookmarks_for_book.assert_awaited_once()
     assert batch_resp.ok is True
     assert batch_resp.push is not None
     assert batch_resp.push.appliedCount == 2
@@ -545,7 +574,7 @@ async def test_rating_requires_value_or_explicit_reset_and_preserves_review(
     client = OfficialGrimmoryClient()
     client.update_personal_rating = AsyncMock(return_value={})  # type: ignore[method-assign]
     client.reset_personal_rating = AsyncMock(return_value=None)  # type: ignore[method-assign]
-    client.get_personal_rating = AsyncMock(return_value=4)  # type: ignore[method-assign]
+    client.get_personal_rating = AsyncMock(return_value=8)  # type: ignore[method-assign]
     client.get_bookmarks_for_book = AsyncMock(return_value=[])  # type: ignore[method-assign]
     service = MetadataService(official_client=client)
 
@@ -978,10 +1007,52 @@ async def test_pull_emits_tombstone_for_confirmed_remote_deletion(
         "42", 77, "bookmark", "bm:deleted-web"
     )
     assert history is not None and history.is_deleted is True
+    acknowledged = await service.pull_metadata(book_id=77, cursor=pulled.nextCursor, creds=mock_creds)
+    assert not any(item.dedupeKey == "bm:deleted-web" for item in acknowledged.items)
     # A second reader or a failed first apply must still see the tombstone.
     retry = await service.pull_metadata(book_id=77, cursor="1970-01-01T00:00:00Z", creds=mock_creds)
     assert any(item.dedupeKey == "bm:deleted-web" and item.payload == {"deleted": True}
                for item in retry.items)
     after_ack = await service.pull_metadata(book_id=77, cursor=retry.nextCursor, creds=mock_creds)
     assert not any(item.dedupeKey == "bm:deleted-web" for item in after_ack.items)
+
+
+@pytest.mark.asyncio
+async def test_metadata_edit_retry_and_web_rating(
+    mock_creds: ClientCredentials, verified_bearer: VerifiedBearer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "grimmlink_adapter.services.metadata_service.get_official_bearer", AsyncMock(return_value=verified_bearer)
+    )
+    converter = AsyncMock(return_value="epubcfi(/6/10)")
+    monkeypatch.setattr("grimmlink_adapter.services.metadata_service.prose_converter.convert", converter)
+    client = OfficialGrimmoryClient()
+    client.create_bookmark = AsyncMock(return_value={"id": 909})  # type: ignore[method-assign]
+    client.update_bookmark = AsyncMock(side_effect=[RuntimeError("offline"), {}, {}, {}])  # type: ignore[method-assign]
+    client.update_personal_rating = AsyncMock(return_value={})  # type: ignore[method-assign]
+    client.get_personal_rating = AsyncMock(return_value=9)  # type: ignore[method-assign]
+    service = MetadataService(official_client=client)
+    req = GrimmlinkMetadataSyncRequest(
+        bookId=909, bookHash="test-epub", fileFormat="EPUB",
+        bookmarks=[GrimmlinkBookmarkPayload(
+            dedupeKey="b", title="Bookmark", notes="first", location=GrimmlinkLocationPayload(pos0="/body/a")
+        )],
+    )
+    with pytest.raises(RuntimeError, match="offline"):
+        await service.sync_metadata(req, creds=mock_creds)
+    assert await MetadataSyncStore.get_applied_record("42", 909, "bookmark", "b") is None
+    for note in ("first", "edit", "first"):
+        req.bookmarks[0].notes = note
+        result = await service.sync_metadata(req, creds=mock_creds)
+        assert result.results.bookmarks[0].status == "SUCCESS"
+    client.create_bookmark.assert_awaited_once()
+    assert client.create_bookmark.call_args.args[0]["cfi"] == "epubcfi(/6/10)"
+    assert [c.args[1]["notes"] for c in client.update_bookmark.await_args_list] == ["first", "first", "edit", "first"]
+    for value in (7, 8, 7):
+        await service.sync_metadata(GrimmlinkMetadataSyncRequest(
+            bookId=909, rating=GrimmlinkRatingPayload(value=value, scale=10, dedupeKey=f"r:{value}")
+        ), creds=mock_creds)
+    assert [c.args[1] for c in client.update_personal_rating.await_args_list] == [7, 8, 7]
+    pulled = await service.pull_metadata(book_id=909, device_id="reader", item_type="rating", creds=mock_creds)
+    assert pulled.items[0].payload["value"] == 9
 

@@ -40,6 +40,7 @@ from grimmlink_adapter.official.identity_lookup import (
     GrimmoryIdentityLookup,
     GrimmoryIdentityLookupError,
 )
+from grimmlink_adapter.performance import record_activity
 from grimmlink_adapter.security.auth_extractor import (
     ClientCredentials,
     get_adapter_session,
@@ -621,6 +622,8 @@ async def _write_progress(
         else:
             outcome = "synced"
         await reader_activity.record_attempt(server_key(), owner, book_hash, request, outcome, position=position)
+        if outcome == "synced":
+            record_activity(owner, syncs=1)
     return {
         **result,
         "operationId": str(request.operationId),
@@ -716,6 +719,7 @@ async def v2_sync_metadata(
             merge_categories=request.mergeCategories,
             replace_mode=request.replaceMode,
         )
+        record_activity(getattr(bearer, "user_id", None), writes=1)
         return {**result, "operationId": str(request.operationId)}
     finally:
         await client.aclose()
@@ -766,6 +770,19 @@ def _source_books(source: Path) -> list[Path]:
         path for path in source.parent.iterdir()
         if path.is_file() and path.suffix.lower() in _BOOK_SUFFIXES and path.stem == source.stem
     )
+
+
+@router.get("/local/assets/{name}", include_in_schema=False)
+async def dashboard_asset(name: str) -> FileResponse:
+    assets = {
+        "dashboard.css": "text/css", "live.js": "text/javascript",
+        "noto-thai.woff2": "font/woff2", "noto-latin.woff2": "font/woff2",
+        "anton.woff2": "font/woff2", "Anton-LICENSE.txt": "text/plain", "Noto-LICENSE.txt": "text/plain",
+    }
+    if name not in assets:
+        raise HTTPException(404, "Asset not found")
+    path = Path(__file__).resolve().parent.parent / "static" / "assets" / name
+    return FileResponse(path, media_type=assets[name], headers={"Cache-Control": "no-cache"})
 
 
 @router.get("/local/metadata", include_in_schema=False)
@@ -844,6 +861,7 @@ async def list_metadata_sources(
                     })
         except OSError:
             continue
+    record_activity(session[1].user_id, scans=len(result))
     return result
 
 

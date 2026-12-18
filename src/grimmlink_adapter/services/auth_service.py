@@ -115,7 +115,7 @@ class AuthService:
                     exc.response.status_code if hasattr(exc, "response") else 401
                 )
                 if status_code in (401, 403):
-                    logger.warning("Upstream Official auth rejected credentials for user %s", creds.username)
+                    logger.warning("Upstream Official auth rejected credentials")
                     raise HTTPException(
                         status_code=status.HTTP_401_UNAUTHORIZED,
                         detail="Invalid username or MD5 authentication key.",

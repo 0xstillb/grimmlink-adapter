@@ -33,7 +33,7 @@ class LibraryMapping(BaseModel):
 class LibraryPolicy(BaseModel):
     model_config = ConfigDict(extra="forbid")
     autoEnabled: bool = False
-    intervalSeconds: int = Field(default=300, ge=60, le=86400)
+    intervalSeconds: int = Field(default=900, ge=60, le=86400)
     settleSeconds: int = Field(default=30, ge=10, le=3600)
     sourcePreference: Literal["review", "opf", "json"] = "opf"
     fields: list[str] = Field(default_factory=lambda: list(METADATA_FIELDS))

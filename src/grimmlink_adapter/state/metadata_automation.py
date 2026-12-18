@@ -5,12 +5,14 @@ import time
 from typing import Any
 from uuid import uuid4
 
+from aiosqlite import Connection
+
 from grimmlink_adapter.state.database import get_connection
 
 
 class MetadataAutomationStore:
     @staticmethod
-    async def reconcile_library_presence(server: str, library_id: int, run_id: str, book_ids: set[int]) -> bool:
+    async def reconcile_library_presence(server: str, library_id: int, run_id: str, book_ids: list[int]) -> bool:
         """Apply a completely discovered catalog atomically, unless the run was stopped."""
         async with get_connection() as conn:
             await conn.execute("BEGIN IMMEDIATE")
@@ -25,7 +27,8 @@ class MetadataAutomationStore:
             await conn.execute("CREATE TEMP TABLE observed_books (book_id INTEGER PRIMARY KEY)")
             await conn.executemany("INSERT INTO observed_books(book_id) VALUES(?)", ((book_id,) for book_id in book_ids))
             await conn.execute(
-                """UPDATE metadata_items SET is_present = CASE
+                """UPDATE metadata_items SET observation=json_remove(observation,'$.scan_stamp'),
+                   is_present = CASE
                        WHEN book_id IN (SELECT book_id FROM observed_books) THEN 1 ELSE 0 END
                    WHERE server=? AND library_id=? AND is_present != CASE
                        WHEN book_id IN (SELECT book_id FROM observed_books) THEN 1 ELSE 0 END""",
@@ -49,19 +52,52 @@ class MetadataAutomationStore:
         await conn.execute(f"DELETE FROM metadata_retry_targets WHERE run_id IN ({stale})", args)
 
     @staticmethod
+    async def start_book(run_id: str, progress: dict[str, Any]) -> bool:
+        """Publish the current book only if the operator has not stopped this run."""
+        async with get_connection() as conn:
+            cursor = await conn.execute(
+                """UPDATE metadata_runs SET result=?,updated_at=?
+                   WHERE id=? AND state='running' AND cancel_requested=0""",
+                (json.dumps(progress, ensure_ascii=False), time.time(), run_id),
+            )
+            await conn.commit()
+            return cursor.rowcount == 1
+
+    @staticmethod
     async def record_run_book(run_id: str, book_id: int, result: dict[str, Any], progress: dict[str, Any]) -> None:
+        await MetadataAutomationStore.record_run_batch(run_id, [(book_id, result)], progress)
+
+    @staticmethod
+    async def record_run_batch(
+        run_id: str, results: list[tuple[int, dict[str, Any]]], progress: dict[str, Any],
+    ) -> None:
         # The outcome and cursor commit together, so a restarted worker cannot
         # advance past an unrecorded outcome or double-count a completed book.
         async with get_connection() as conn:
-            await conn.execute(
+            await conn.executemany(
                 "INSERT OR REPLACE INTO metadata_run_results(run_id,book_id,result) VALUES(?,?,?)",
-                (run_id, book_id, json.dumps(result, ensure_ascii=False)),
+                ((run_id, book_id, json.dumps(result, ensure_ascii=False)) for book_id, result in results),
             )
             await conn.execute(
                 "UPDATE metadata_runs SET result=?,updated_at=? WHERE id=?",
                 (json.dumps(progress, ensure_ascii=False), time.time(), run_id),
             )
             await conn.commit()
+
+    @staticmethod
+    async def scan_candidates(server: str, library_id: int, book_ids: list[int]) -> dict[int, dict[str, Any]]:
+        """Read only the fields needed for automatic cache hits in this bounded batch."""
+        rows = await MetadataAutomationStore.query(
+            """SELECT book_id,json_extract(result,'$.state') AS state,
+                      json_extract(observation,'$.scan_stamp') AS scan_stamp,
+                      json_extract(observation,'$.scan_at') AS scan_at,
+                      json_extract(observation,'$.scan_cover') AS scan_cover,
+                      json_extract(observation,'$.policy_hash') AS policy_hash
+               FROM metadata_items WHERE server=? AND library_id=? AND is_present=1
+               AND intent='{}' AND book_id IN (SELECT value FROM json_each(?))""",
+            (server, library_id, json.dumps(book_ids)),
+        )
+        return {row["book_id"]: row for row in rows}
 
     @staticmethod
     async def run_results(run_id: str) -> list[dict[str, Any]]:
@@ -133,30 +169,96 @@ class MetadataAutomationStore:
         return [json.loads(row["book"]) for row in rows]
 
     @staticmethod
+    async def schedule_auto(
+        server: str, library_id: int, owner_id: int, config: str, now: float, interval: int,
+        *, defer: float = 0,
+    ) -> None:
+        """Claim the observed schedule and enqueue it in the same transaction."""
+        async with get_connection() as conn:
+            claimed = await conn.execute(
+                """UPDATE metadata_libraries SET next_due=?
+                   WHERE server=? AND library_id=? AND owner_id=? AND config=? AND next_due<=?
+                     AND json_extract(config,'$.autoEnabled')=1
+                     AND EXISTS (SELECT 1 FROM metadata_accounts
+                                 WHERE server=? AND user_id=? AND blocked_reason IS NULL)""",
+                (now + (defer or interval), server, library_id, owner_id, config, now, server, owner_id),
+            )
+            if claimed.rowcount and not defer:
+                await MetadataAutomationStore._enqueue_locked(conn, server, library_id, owner_id, "check", "auto")
+            await conn.commit()
+
+    @staticmethod
+    async def finish_auto(
+        run: dict[str, Any], config: str, result: dict[str, Any], base: int, quiet: bool,
+    ) -> None:
+        """Advance the idle interval only on a successful, uncancelled full scan."""
+        key = (run["server"], run["library_id"], run["owner_id"])
+        async with get_connection() as conn:
+            await conn.execute("BEGIN IMMEDIATE")
+            delay = base
+            if quiet:
+                async with conn.execute(
+                    """SELECT json_extract(result,'$.interval') AS interval,
+                              json_extract(result,'$.catalogHash') AS catalog FROM metadata_runs
+                       WHERE server=? AND library_id=? AND owner_id=? AND state='completed'
+                       AND mode='check' AND requested_by='auto' ORDER BY updated_at DESC LIMIT 1""", key,
+                ) as cursor:
+                    last = await cursor.fetchone()
+                if last and last["catalog"] and last["catalog"] == result.get("catalogHash"):
+                    previous = int(last["interval"] or base)
+                    delay = max(base, min(3600, 2 * max(base, previous)))
+            result["interval"] = delay
+            now = time.time()
+            done = await conn.execute(
+                """UPDATE metadata_runs SET state='completed',result=?,updated_at=?
+                   WHERE id=? AND state='running' AND cancel_requested=0""",
+                (json.dumps(result, ensure_ascii=False), now, run["id"]),
+            )
+            if done.rowcount:
+                await conn.execute(
+                    """UPDATE metadata_libraries SET next_due=? WHERE server=? AND library_id=?
+                       AND owner_id=? AND config=? AND json_extract(config,'$.autoEnabled')=1""",
+                    (now + delay, *key, config),
+                )
+            else:
+                await conn.execute(
+                    "UPDATE metadata_runs SET state='cancelled' WHERE id=? AND cancel_requested=1", (run["id"],)
+                )
+            await conn.commit()
+
+    @staticmethod
     async def enqueue(server: str, library_id: int, owner_id: int, mode: str, requested_by: str) -> str:
         async with get_connection() as conn:
             await conn.execute("BEGIN IMMEDIATE")
-            async with conn.execute(
-                "SELECT id, state FROM metadata_runs WHERE server=? AND library_id=? AND mode=? AND state IN ('queued','running') AND cancel_requested=0 ORDER BY created_at LIMIT 1",
-                (server, library_id, mode),
-            ) as cursor:
-                existing = await cursor.fetchone()
-            if existing:
-                if requested_by != "auto":
-                    if existing["state"] == "running":
-                        await conn.execute("UPDATE metadata_runs SET followup=1,requested_by='manual' WHERE id=?", (existing["id"],))
-                    else:
-                        await conn.execute("UPDATE metadata_runs SET available_at=0,requested_by='manual' WHERE id=?", (existing["id"],))
-                await conn.commit()
-                return str(existing["id"])
-            await MetadataAutomationStore.prune_run_history(conn, server, library_id, owner_id)
-            run_id, now = str(uuid4()), time.time()
-            await conn.execute(
-                "INSERT INTO metadata_runs(id,server,library_id,owner_id,mode,requested_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
-                (run_id, server, library_id, owner_id, mode, requested_by, now, now),
+            run_id = await MetadataAutomationStore._enqueue_locked(
+                conn, server, library_id, owner_id, mode, requested_by
             )
             await conn.commit()
             return run_id
+
+    @staticmethod
+    async def _enqueue_locked(
+        conn: Connection, server: str, library_id: int, owner_id: int, mode: str, requested_by: str,
+    ) -> str:
+        async with conn.execute(
+            "SELECT id, state FROM metadata_runs WHERE server=? AND library_id=? AND owner_id=? AND mode=? AND state IN ('queued','running') AND cancel_requested=0 ORDER BY created_at LIMIT 1",
+            (server, library_id, owner_id, mode),
+        ) as cursor:
+            existing = await cursor.fetchone()
+        if existing:
+            if requested_by != "auto":
+                if existing["state"] == "running":
+                    await conn.execute("UPDATE metadata_runs SET followup=1,requested_by='manual' WHERE id=?", (existing["id"],))
+                else:
+                    await conn.execute("UPDATE metadata_runs SET available_at=0,requested_by='manual' WHERE id=?", (existing["id"],))
+            return str(existing["id"])
+        await MetadataAutomationStore.prune_run_history(conn, server, library_id, owner_id)
+        run_id, now = str(uuid4()), time.time()
+        await conn.execute(
+            "INSERT INTO metadata_runs(id,server,library_id,owner_id,mode,requested_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+            (run_id, server, library_id, owner_id, mode, requested_by, now, now),
+        )
+        return run_id
 
     @staticmethod
     async def item(server: str, library_id: int, book_id: int) -> dict[str, Any]:

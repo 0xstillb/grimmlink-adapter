@@ -1,10 +1,13 @@
 """Paired reader operations that do not wait for an upstream round trip."""
 
+import asyncio
 import hashlib
 import json
+import sqlite3
 import time
 from typing import Annotated, Any, Literal
 
+from aiosqlite import Connection
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
@@ -17,7 +20,7 @@ from grimmlink_adapter.official.client import OfficialGrimmoryClient
 from grimmlink_adapter.official.exceptions import OfficialClientError
 from grimmlink_adapter.security.auth_extractor import get_adapter_session
 from grimmlink_adapter.security.metadata_vault import metadata_cipher
-from grimmlink_adapter.services.reader_worker import health
+from grimmlink_adapter.services.reader_worker import health, notify_refresh, notify_upload
 from grimmlink_adapter.state import devices
 from grimmlink_adapter.state.adapter_sessions import AdapterSession
 from grimmlink_adapter.state.database import get_connection
@@ -108,11 +111,27 @@ async def pair(request: Claim) -> dict[str, Any]:
     return paired
 
 
+async def _touch_timestamp(db: Connection, sql: str, params: tuple[Any, ...]) -> None:
+    """Skip an optional heartbeat under contention. The next request will retry."""
+    await db.execute("PRAGMA busy_timeout=50")
+    try:
+        await db.execute(sql, params)
+        await db.commit()
+    except sqlite3.OperationalError as exc:
+        if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY:
+            raise
+        await db.rollback()
+
+
 @router.get("/device/connect")
 async def connect(request: Request, device: Reader) -> dict[str, Any]:
     now = int(time.time())
     if now - device["last_seen"] >= 30:
-        await Store.execute("UPDATE paired_readers SET last_seen=? WHERE id=?", (now, device["id"]))
+        async with get_connection() as db:
+            await _touch_timestamp(
+                db, "UPDATE paired_readers SET last_seen=? WHERE id=? AND last_seen<?",
+                (now, device["id"], now),
+            )
     counts = await Store.query(
         "SELECT state,count(*) AS n FROM reader_uploads WHERE device=? GROUP BY state",
         (device["id"],),
@@ -138,6 +157,20 @@ async def unpair(device: Reader) -> dict[str, bool]:
     return {"revoked": True}
 
 
+def _decode_snapshot(payload: bytes) -> Any:
+    return json.loads(metadata_cipher().decrypt(payload))
+
+
+def _snapshot_books(
+    payload: bytes, total: int | None, offset: int, paged: bool
+) -> list[GrimmlinkBookSummary]:
+    items = _decode_snapshot(payload)
+    if total is not None and total != len(items):
+        raise HTTPException(404, "Incomplete snapshot. Use live data.")
+    page = items[offset : offset + 100] if paged else items
+    return [GrimmlinkBookSummary.model_validate(item) for item in page]
+
+
 @router.get("/device/cache/{kind}/{shelf}")
 async def cached(
     device: Reader,
@@ -159,37 +192,66 @@ async def cached(
     now = int(time.time())
     key = (server(), device["owner"], kind, shelf)
     async with get_connection() as db:
-        await db.execute("BEGIN IMMEDIATE")
-        rows = list(
-            await db.execute_fetchall(
-                "SELECT saved,payload FROM reader_cache WHERE server=? AND owner=? AND kind=? AND shelf=?",
-                key,
+        # Frequent reads can share the WAL snapshot with an active metadata writer.
+        async with db.execute(
+            """SELECT requested,saved,checked,book_count,revision,payload IS NOT NULL AS populated,
+                CASE WHEN shelf>0 AND revision=? AND book_count IS NOT NULL
+                     THEN NULL ELSE payload END AS payload
+                FROM reader_cache WHERE server=? AND owner=? AND kind=? AND shelf=?""",
+            (since, *key),
+        ) as cursor:
+            row = await cursor.fetchone()
+        if not row:
+            # Count and insert in one statement, so simultaneous new watches cannot exceed the cap.
+            inserted = await db.execute(
+                """INSERT INTO reader_cache(server,owner,kind,shelf,requested)
+                SELECT ?,?,?,?,? WHERE (
+                    SELECT count(*) FROM reader_cache WHERE server=? AND owner=?
+                ) < 128 ON CONFLICT(server,owner,kind,shelf) DO NOTHING""",
+                (*key, now, *key[:2]),
             )
-        )
-        if not rows:
-            size = list(
-                await db.execute_fetchall(
-                    "SELECT count(*) FROM reader_cache WHERE server=? AND owner=?", key[:2]
+            if not inserted.rowcount:
+                existing = await db.execute_fetchall(
+                    "SELECT 1 FROM reader_cache WHERE server=? AND owner=? AND kind=? AND shelf=?", key
                 )
+                if not existing:
+                    raise HTTPException(429, "Shelf watch limit reached.")
+            await db.commit()
+        elif row["requested"] <= now - 60:
+            await _touch_timestamp(
+                db,
+                """UPDATE reader_cache SET requested=? WHERE server=? AND owner=? AND kind=?
+                   AND shelf=? AND requested<=?""",
+                (now, *key, now - 60),
             )
-            if size[0][0] >= 128:
-                raise HTTPException(429, "Shelf watch limit reached.")
-        await db.execute(
-            """INSERT INTO reader_cache(server,owner,kind,shelf,requested) VALUES(?,?,?,?,?)
-            ON CONFLICT(server,owner,kind,shelf) DO UPDATE SET requested=excluded.requested""",
-            (*key, now),
-        )
-        await db.commit()
-    if not rows or not rows[0]["payload"] or now - rows[0]["saved"] > 86400:
+    if not row or row["checked"] <= now - 90:
+        notify_refresh()
+    if not row or not row["populated"] or not 0 <= now - row["saved"] <= 86400:
         raise HTTPException(404, "No recent snapshot. Use live data.")
-    data = json.loads(metadata_cipher().decrypt(rows[0]["payload"]))
-    info: dict[str, Any] = {
-        "cachedAt": rows[0]["saved"],
-        "ageSeconds": max(0, now - rows[0]["saved"]),
-    }
+    info: dict[str, Any] = {"cachedAt": row["saved"], "ageSeconds": now - row["saved"]}
     if not shelf:
+        data = await asyncio.to_thread(_decode_snapshot, row["payload"])
         return {**info, **(data if kind == "continue" else {"items": data})}
-    books = [GrimmlinkBookSummary.model_validate(item) for item in data]
+
+    revision, total = row["revision"], row["book_count"]
+    # Refresh publishes the encrypted payload and its revision atomically.
+    indexed = bool(revision and total is not None)
+    if indexed and since == revision:
+        return {
+            **info, "shelfId": shelf, "shelfType": kind, "total": total,
+            "mode": "delta", "revision": revision, "base": since,
+            "added": [], "updated": [], "removed": [],
+        }
+    if indexed and snapshot and (snapshot != revision[:32] or offset >= total):
+        raise HTTPException(410, "Snapshot changed.")
+    paged = indexed and since is None
+    books = await asyncio.to_thread(_snapshot_books, row["payload"], total, offset, paged)
+    if paged:
+        return {
+            **info, "shelfId": shelf, "shelfType": kind, "total": total,
+            "mode": "full", "revision": revision, "snapshotId": revision[:32],
+            "offset": offset, "items": books,
+        }
     scope = (settings.GRIMMORY_BASE_URL, f"user:{device['owner']}", shelf, kind)
     changes = await compare_shelf(scope, books, since, 100)
     token = str(changes["revision"])[:32]
@@ -200,43 +262,142 @@ async def cached(
     return {**info, **changes, "shelfId": shelf, "shelfType": kind, "total": len(books)}
 
 
-async def enqueue(
-    device: dict[str, Any], kind: str, target: str, payload: BaseModel, response: Response
-) -> dict[str, Any]:
-    raw = payload.model_dump_json()
-    if len(raw.encode()) > 2_000_000:
+def _prepare_upload(kind: str, target: str, payload: BaseModel) -> tuple[str, bytes]:
+    raw = payload.model_dump_json().encode()
+    if len(raw) > 2_000_000:
         raise HTTPException(413, "Batch too large.")
     stable = payload.model_dump(mode="json", exclude={"timestamp"} if kind == "metadata" else set())
     op = hashlib.sha256(json.dumps([kind, target, stable], sort_keys=True).encode()).hexdigest()
-    now = int(time.time())
+    return op, raw
+
+
+async def upload_receipt(
+    device_id: str, op: str, response: Response,
+) -> dict[str, Any] | None:
+    rows = await Store.query(
+        "SELECT state,error,result FROM reader_uploads WHERE device=? AND op=?", (device_id, op)
+    )
+    if not rows:
+        return None
+    row = rows[0]
+    if row["state"] == "pending":
+        response.status_code = 202
+        return {"status": "queued", "receipt": op}
+    if row["state"] in ("failed", "resolved"):
+        # A failed upstream lookup is not a missing receipt. A 404 here would
+        # cause paired readers to submit the exact same operation again.
+        response.status_code = 409
+        return {"status": row["state"], "receipt": op, "error": row["error"]}
+    if not row["result"]:
+        raise HTTPException(409, "Upload outcome unavailable. Review before retrying.")
+    result = dict(await asyncio.to_thread(_decode_snapshot, row["result"]))
+    if row["state"] == "conflict":
+        result["receipt"] = op
+    return result
+
+
+@router.get("/device/uploads/issues")
+async def upload_issues(device: Reader, after: int = Query(0, ge=0)) -> dict[str, Any]:
+    """List only this reader's actionable receipts, never their payloads."""
+    items = await Store.query(
+        """SELECT seq,op AS receipt,kind,target,state,error,created,attempts
+           FROM reader_uploads WHERE device=? AND state IN ('conflict','failed') AND seq>?
+           ORDER BY seq LIMIT 50""",
+        (device["id"], after),
+    )
+    return {"items": items}
+
+
+async def _owned_upload(db: Connection, device_id: str, receipt: str) -> sqlite3.Row:
+    async with db.execute(
+        "SELECT seq,state,kind,target FROM reader_uploads WHERE device=? AND op=?",
+        (device_id, receipt),
+    ) as cursor:
+        row = await cursor.fetchone()
+    if row is None:
+        raise HTTPException(404, "Receipt expired or unknown.")
+    return row
+
+
+@router.post("/device/receipts/{receipt}/retry", status_code=202)
+async def retry_upload(receipt: str, device: Reader) -> dict[str, str]:
+    """Retry the original encrypted operation once, without changing its order."""
+    if device["blocked_reason"]:
+        raise HTTPException(503, "Reconnect background account.")
     async with get_connection() as db:
         await db.execute("BEGIN IMMEDIATE")
-        rows = list(
-            await db.execute_fetchall(
-                "SELECT state,result,error FROM reader_uploads WHERE device=? AND op=?",
-                (device["id"], op),
+        row = await _owned_upload(db, device["id"], receipt)
+        if row["state"] == "failed":
+            newer = await db.execute_fetchall(
+                """SELECT 1 FROM reader_uploads WHERE device=? AND kind=? AND target=?
+                   AND seq>? LIMIT 1""",
+                (device["id"], row["kind"], row["target"], row["seq"]),
             )
-        )
-        if not rows:
-            n = list(
-                await db.execute_fetchall(
-                    "SELECT count(*) FROM reader_uploads WHERE device=? AND state='pending'",
-                    (device["id"],),
-                )
+            if newer:
+                raise HTTPException(409, "A newer upload exists. Review it first.")
+            changed = await db.execute(
+                """UPDATE reader_uploads SET state='pending',error=NULL,due=?
+                   WHERE seq=? AND payload IS NOT NULL AND
+                   (SELECT count(*) FROM reader_uploads WHERE device=? AND state='pending')<1000""",
+                (int(time.time()), row["seq"], device["id"]),
             )
-            if n[0][0] >= 1000:
-                raise HTTPException(429, "Queue full. Keep the local copy.")
+            if not changed.rowcount:
+                raise HTTPException(429, "Cannot requeue. Keep the local copy.")
+        elif row["state"] != "pending":
+            raise HTTPException(409, "Only failed uploads can be retried.")
+        await db.commit()
+    notify_upload()
+    return {"status": "queued", "receipt": receipt}
+
+
+@router.post("/device/receipts/{receipt}/resolve")
+async def resolve_upload(receipt: str, device: Reader) -> dict[str, str]:
+    """Acknowledge an exact reviewed position without writing to Grimmory."""
+    async with get_connection() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        row = await _owned_upload(db, device["id"], receipt)
+        if row["kind"] != "progress" or row["state"] not in ("conflict", "resolved"):
+            raise HTTPException(409, "Not a position conflict.")
+        if row["state"] == "conflict":
             await db.execute(
-                """INSERT INTO reader_uploads(device,op,kind,target,payload,due,created)
-                                VALUES(?,?,?,?,?,?,?)""",
-                (device["id"], op, kind, target, metadata_cipher().encrypt(raw.encode()), now, now),
+                """UPDATE reader_uploads SET state='resolved',due=?,payload=NULL,result=NULL
+                   WHERE seq=?""",
+                (int(time.time()), row["seq"]),
             )
-            await db.commit()
-        elif rows[0]["state"] == "failed":
-            raise HTTPException(rows[0]["error"] or 422, "Upload needs review.")
-        elif rows[0]["result"]:
-            result: dict[str, Any] = json.loads(metadata_cipher().decrypt(rows[0]["result"]))
-            return result
+        await db.commit()
+    return {"status": "resolved", "receipt": receipt}
+
+
+def _encrypt_upload(raw: bytes) -> bytes:
+    return metadata_cipher().encrypt(raw)
+
+
+async def enqueue(
+    device: dict[str, Any], kind: str, target: str, payload: BaseModel, response: Response
+) -> dict[str, Any]:
+    op, raw = await asyncio.to_thread(_prepare_upload, kind, target, payload)
+    existing = await upload_receipt(device["id"], op, response)
+    if existing is not None:
+        return existing
+
+    encrypted = await asyncio.to_thread(_encrypt_upload, raw)
+    now = int(time.time())
+    async with get_connection() as db:
+        # Count and insert atomically, even if concurrent sends missed the initial lookup.
+        inserted = await db.execute(
+            """INSERT INTO reader_uploads(device,op,kind,target,payload,due,created)
+               SELECT ?,?,?,?,?,?,? WHERE (
+                   SELECT count(*) FROM reader_uploads WHERE device=? AND state='pending'
+               ) < 1000 ON CONFLICT(device,op) DO NOTHING""",
+            (device["id"], op, kind, target, encrypted, now, now, device["id"]),
+        )
+        await db.commit()
+    if not inserted.rowcount:
+        existing = await upload_receipt(device["id"], op, response)
+        if existing is not None:
+            return existing
+        raise HTTPException(429, "Queue full. Keep the local copy.")
+    notify_upload()
     response.status_code = 202
     return {"status": "queued", "receipt": op}
 

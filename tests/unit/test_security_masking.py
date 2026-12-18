@@ -2,8 +2,63 @@
 
 import logging
 
+import httpx
+import pytest
+from uvicorn.logging import AccessFormatter
+
+from grimmlink_adapter.main import create_app
 from grimmlink_adapter.security.auth_extractor import ClientCredentials
-from grimmlink_adapter.security.masking import SecretMaskingFilter, mask_secret
+from grimmlink_adapter.security.masking import SecretMaskingFilter, mask_secret, redact_headers
+
+
+def test_mask_reader_request_headers_and_pairing_secrets() -> None:
+    headers = {"X-Reader-Proof": "private1", "x-reader-nonce": "private2",
+               "Authorization": "Basic private3", "Cookie": "session=private4; foo=private5"}
+    assert "private" not in str(redact_headers(headers))
+    assert "private" not in mask_secret(str(headers))
+    assert "private" not in mask_secret('{"pairingCode":"private6","password":"a\\"private7"}')
+    assert "private" not in mask_secret("Bearer private8 x-reader-proof=private9")
+    assert "private" not in mask_secret('{"bearer_token":"private10')
+    assert "private" not in mask_secret("https://reader:private11@example.org/test")
+    assert "123456" not in mask_secret('{"code":"123456"}')
+
+
+def test_masking_filter_handles_tracebacks_and_preserves_access_log_arguments() -> None:
+    try:
+        raise ValueError("token=private1")
+    except ValueError as exc:
+        record = logging.LogRecord("app", 40, "", 0, "failed", (), (type(exc), exc, exc.__traceback__))
+    SecretMaskingFilter().filter(record)
+    output = logging.Formatter().format(record)
+    assert "private" not in output and "ValueError" in output
+    path = "/api/grimmlink/v2/device/route/private2?token=private3"
+    args = ("127.0.0.1", "GET", path, "1.1", 200)
+    record = logging.LogRecord("uvicorn.access", 20, "", 0, '%s - "%s %s HTTP/%s" %d', args, None)
+    SecretMaskingFilter().filter(record)
+    assert record.args and len(record.args) == 5
+    assert "private" not in record.getMessage()
+    assert "/device/route/" in record.getMessage() and "200" in record.getMessage()
+    line = AccessFormatter("%(request_line)s %(status_code)s", use_colors=False).format(record)
+    assert "private" not in line and "200" in line
+
+
+@pytest.mark.asyncio
+async def test_errors_do_not_echo_arbitrary_upstream_text_or_private_paths(caplog: pytest.LogCaptureFixture) -> None:
+    app = create_app()
+
+    @app.get("/test/{reader}")
+    async def fail() -> None:
+        raise RuntimeError("private upstream text")
+
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/test/private-reader")
+    assert response.status_code == 500
+    assert response.json()["error"] == "internal_error"
+    assert "private" not in response.text
+    errors = [r.getMessage() for r in caplog.records if r.name == "grimmlink_adapter.main"]
+    assert any("/test/{reader}" in msg and "RuntimeError" in msg for msg in errors)
+    assert all("private" not in msg for msg in errors)
 
 
 def test_mask_secret_bearer_token() -> None:

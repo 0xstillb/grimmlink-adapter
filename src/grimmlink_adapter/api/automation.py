@@ -16,6 +16,7 @@ from grimmlink_adapter.models.automation import (
     ResolveMetadataConflict,
 )
 from grimmlink_adapter.official.client import OfficialGrimmoryClient
+from grimmlink_adapter.performance import active_transfers, activity_rates
 from grimmlink_adapter.security.auth_extractor import (
     ClientCredentials,
     get_adapter_session,
@@ -79,6 +80,47 @@ async def owned(library_id: int, owner_id: int) -> dict[str, Any]:
     return rows[0]
 
 
+@router.get("/schedule")
+async def schedule(response: Response, owner_id: int = Depends(operator)) -> dict[str, Any]:
+    """One owner-scoped local status read for all visible rows. Never load book payloads."""
+    response.headers["Cache-Control"] = "no-store"
+    rows = await Store.query(
+        """WITH ranked AS (
+               SELECT library_id, id,
+                      MAX(CASE WHEN state='completed' THEN updated_at END)
+                        OVER (PARTITION BY library_id) AS lastCompleted,
+                      ROW_NUMBER() OVER (PARTITION BY library_id ORDER BY
+                        CASE state WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END,updated_at DESC) AS rank
+               FROM metadata_runs WHERE server=? AND owner_id=?
+           )
+           SELECT l.library_id AS libraryId,
+                  CASE WHEN json_extract(l.config,'$.autoEnabled')=1 THEN l.next_due END AS nextDue,
+                  r.id AS runId,r.state,r.mode,latest.lastCompleted,
+                  json_extract(r.result,'$.phase') AS phase,
+                  json_extract(r.result,'$.position') AS position,
+                  json_extract(r.result,'$.total') AS total,
+                  COALESCE(json_extract(r.result,'$.counts.failed'),0)
+                    + COALESCE(json_extract(r.result,'$.counts.blocked'),0)
+                    + COALESCE(json_extract(r.result,'$.counts.needs_review'),0)
+                    + COALESCE(json_extract(r.result,'$.counts.partial'),0) AS issues
+           FROM metadata_libraries l LEFT JOIN ranked latest ON l.library_id=latest.library_id AND latest.rank=1
+           LEFT JOIN metadata_runs r ON r.id=latest.id
+           WHERE l.server=? AND l.owner_id=?""",
+        (server_key(), owner_id, server_key(), owner_id),
+    )
+    queue = await Store.query(
+        """SELECT COUNT(CASE WHEN u.state='pending' THEN 1 END) AS pending,
+                  COUNT(CASE WHEN u.state IN ('failed','conflict') THEN 1 END) AS issues
+           FROM paired_readers d JOIN reader_uploads u ON u.device=d.id
+           WHERE d.server=? AND d.owner=? AND u.state IN ('pending','failed','conflict')""",
+        (server_key(), owner_id),
+    )
+    return {
+        "schedules": rows, "reader": {**queue[0], "active": active_transfers(owner_id)},
+        "rates": activity_rates(owner_id),
+    }
+
+
 @router.get("/libraries")
 async def libraries(response: Response, owner_id: int = Depends(operator), creds: ClientCredentials = Depends(require_v2_credentials)) -> dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
@@ -136,17 +178,25 @@ async def save_policy(library_id: int, policy: LibraryPolicy, owner_id: int = De
 
     async with get_connection() as conn:
         await conn.execute("BEGIN IMMEDIATE")
-        async with conn.execute("SELECT owner_id FROM metadata_libraries WHERE server=? AND library_id=?", (server_key(), library_id)) as cursor:
+        async with conn.execute("SELECT owner_id,config FROM metadata_libraries WHERE server=? AND library_id=?", (server_key(), library_id)) as cursor:
             existing = await cursor.fetchone()
         if existing and existing["owner_id"] != owner_id:
             raise HTTPException(409, "This library is managed by another linked account")
         await conn.execute("""INSERT INTO metadata_libraries(server,library_id,owner_id,name,config,enrolled_at)
-            VALUES(?,?,?,?,?,?) ON CONFLICT(server,library_id) DO UPDATE SET name=excluded.name,config=excluded.config""",
+            VALUES(?,?,?,?,?,?) ON CONFLICT(server,library_id) DO UPDATE SET name=excluded.name,config=excluded.config,
+            next_due=CASE WHEN config!=excluded.config THEN 0 ELSE next_due END""",
                            (server_key(), library_id, owner_id, library.get("name", str(library_id)), policy.model_dump_json(), time.time()))
+        # Never resume a partially processed automatic snapshot under a new mapping or policy.
+        if not policy.autoEnabled or (existing and existing["config"] != policy.model_dump_json()):
+            await conn.execute(
+                """UPDATE metadata_runs SET cancel_requested=1,followup=0,
+                   state=CASE WHEN state='queued' THEN 'cancelled' ELSE state END
+                   WHERE server=? AND library_id=? AND owner_id=? AND requested_by='auto'
+                     AND state IN ('queued','running')""",
+                (server_key(), library_id, owner_id),
+            )
         await conn.commit()
     metadata_automation.wake.set()
-    if not policy.autoEnabled:
-        await Store.execute("UPDATE metadata_runs SET cancel_requested=1,followup=0,state=CASE WHEN state='queued' THEN 'cancelled' ELSE state END WHERE server=? AND library_id=? AND requested_by='auto' AND state IN ('queued','running')", (server_key(), library_id))
     return {"status": "saved", "policy": policy.model_dump()}
 
 

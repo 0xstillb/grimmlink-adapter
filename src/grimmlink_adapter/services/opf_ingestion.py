@@ -30,6 +30,7 @@ from grimmlink_adapter.opf.parser import (
     parse_opf,
 )
 from grimmlink_adapter.opf.sidecar import parse_metadata_sidecar, write_sidecars
+from grimmlink_adapter.performance import record_activity
 from grimmlink_adapter.state.opf_ingestion import OPFStateStore
 
 
@@ -214,6 +215,7 @@ class OPFIngestionService:
                 await self.official_client.update_book_metadata(
                     identity["book_id"], bearer_token, payload,
                 )
+                record_activity(getattr(bearer_token, "user_id", None), writes=1)
                 api_result = "success"
                 if document.cover_path:
                     metadata_sidecar, cover_sidecar = write_sidecars(
@@ -322,10 +324,12 @@ class OPFIngestionService:
             detail,
         )
 
-    async def _source_file_writes_disabled(self, bearer_token: str) -> bool:
+    async def _source_file_writes_disabled(self, bearer_token: str, *, propagate_errors: bool = False) -> bool:
         try:
             app_settings = await self.official_client.get_app_settings(bearer_token)
         except OfficialClientError:
+            if propagate_errors:
+                raise
             # A local sidecar remains safe, but no Official write may proceed
             # until persistence settings are positively known.
             return False
@@ -368,6 +372,7 @@ class OPFIngestionService:
             return "pending_import", "official_file_persistence_enabled"
         try:
             await self.official_client.import_book_sidecar(book_id, bearer_token)
+            record_activity(getattr(bearer_token, "user_id", None), writes=1)
         except (OfficialAuthError, OfficialPermissionError) as exc:
             raise OPFAuthorizationError("Official rejected sidecar import access") from exc
         except (OfficialTimeoutError, OfficialTransportError, OfficialBadResponseError):

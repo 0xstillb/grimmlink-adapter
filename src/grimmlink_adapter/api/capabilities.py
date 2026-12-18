@@ -56,6 +56,7 @@ async def get_capabilities(request: Request) -> GrimmlinkCapabilitiesResponse:
                 "directConnectV1": True,
                 "readerCacheV1": True,
                 "readerQueueV1": True,
+                "readerRecoveryV1": True,
                 "routeProofV1": True,
                 "readerReceiptV1": True,
                 "readerIndexV1": True,

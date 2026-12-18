@@ -282,7 +282,7 @@ class OfficialGrimmoryClient:
         Never logs refresh token. Updates internal JWTAuth tokens and expiry.
         """
         if not self.jwt_auth or not self.jwt_auth.refresh_token:
-            raise OfficialAuthError("Cannot refresh token: no refresh token available")
+            raise OfficialAuthError("No refresh token available")
 
         payload = {"refreshToken": self.jwt_auth.refresh_token}
         try:
@@ -1331,7 +1331,7 @@ class OfficialGrimmoryClient:
     async def update_personal_rating(
         self, book_id: int, rating: int, bearer_token: str,
     ) -> dict[str, Any]:
-        """Update personal rating (1-5) on Official Grimmory."""
+        """Update personal rating (1-10) on Official Grimmory."""
         resp = await self._send_request(
             method="PUT",
             path=OFFICIAL_BOOKS_PERSONAL_RATING,

@@ -312,6 +312,49 @@ async def test_bearer_progress_update_writes_pdf_projection() -> None:
 
 
 @pytest.mark.asyncio
+async def test_mismatched_identities_are_rejected_before_progress_lookup_or_write() -> None:
+    creds = ClientCredentials(username="other", md5_key="md5", bearer_token="jwt")
+    client = AsyncMock()
+    with patch(
+        "grimmlink_adapter.services.request_auth.AuthService.authorize_client",
+        side_effect=[SimpleNamespace(userId=7), SimpleNamespace(userId=8)],
+    ), patch.object(BookIdentityStore, "lookup_by_current_hash") as lookup:
+        with pytest.raises(HTTPException) as error:
+            await ProgressService(client).update_progress(
+                KoreaderProgressPayload(bookHash="mixed", bookId=42, fileFormat="PDF", currentPage=2),
+                creds,
+            )
+    assert error.value.status_code == 401
+    lookup.assert_not_awaited()
+    client.update_book_progress.assert_not_awaited()
+    client.update_koreader_progress.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_active_reader_reuses_verified_mapping_and_skips_status_probe() -> None:
+    client = AsyncMock()
+    client.get_book_by_id.return_value = {"readStatus": "READING"}
+    mapping = SimpleNamespace(book_id=42, book_file_id=101, format="PDF")
+    creds = ClientCredentials(username="reader", md5_key="md5", bearer_token="jwt")
+    with patch(
+        "grimmlink_adapter.services.progress_service.get_official_bearer",
+        new=AsyncMock(return_value=VerifiedBearer("jwt", 7)),
+    ) as verify, patch.object(BookIdentityStore, "lookup_by_current_hash", return_value=[mapping]):
+        result = await ProgressService(client).update_progress(
+            KoreaderProgressPayload(
+                bookHash="active-pdf", bookId=42, bookFileId=101, fileFormat="PDF",
+                progress="3", currentPage=3, totalPages=100, timestamp=100,
+            ),
+            creds,
+        )
+    verify.assert_awaited_once_with(creds)
+    client.get_book_by_id.assert_awaited_once_with(42, "jwt")
+    client.update_book_progress.assert_awaited_once()
+    client.update_read_status.assert_not_awaited()
+    assert result["readStatus"]["status"] == "unchanged"
+
+
+@pytest.mark.asyncio
 async def test_three_pages_of_long_pdf_mark_reading_below_upstream_percent_threshold() -> None:
     client = AsyncMock()
     client.update_book_progress.return_value = {}

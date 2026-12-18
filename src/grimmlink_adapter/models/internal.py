@@ -1,9 +1,14 @@
 """Internal normalized data models used across adapter services and state."""
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
+
+
+def _utc_timestamp() -> datetime:
+    """Keep existing SQLite timestamps in UTC without a timezone suffix."""
+    return datetime.now(UTC).replace(tzinfo=None)
 
 
 class NormalizedProgress(BaseModel):
@@ -26,7 +31,7 @@ class NormalizedProgress(BaseModel):
     total_pages: int | None = None
     device_id: str | None = None
     device_name: str | None = None
-    timestamp: datetime = Field(default_factory=datetime.utcnow)
+    timestamp: datetime = Field(default_factory=_utc_timestamp)
 
     @property
     def percentage(self) -> float | None:
@@ -89,8 +94,8 @@ class OutboxAction(BaseModel):
     retry_count: int = 0
     max_retries: int = 5
     last_error: str | None = None
-    created_at: datetime = Field(default_factory=datetime.utcnow)
-    updated_at: datetime = Field(default_factory=datetime.utcnow)
+    created_at: datetime = Field(default_factory=_utc_timestamp)
+    updated_at: datetime = Field(default_factory=_utc_timestamp)
 
 
 class CachedToken(BaseModel):
@@ -103,7 +108,7 @@ class CachedToken(BaseModel):
     access_token: str
     refresh_token: str | None = None
     expires_at: datetime | None = None
-    updated_at: datetime = Field(default_factory=datetime.utcnow)
+    updated_at: datetime = Field(default_factory=_utc_timestamp)
 
 
 class BookHashEntry(BaseModel):
@@ -118,7 +123,7 @@ class BookHashEntry(BaseModel):
     file_size: int | None = None
     filename: str | None = None
     title: str | None = None
-    cached_at: datetime = Field(default_factory=datetime.utcnow)
+    cached_at: datetime = Field(default_factory=_utc_timestamp)
 
 
 class ManagedFileRecord(BaseModel):
@@ -133,7 +138,7 @@ class ManagedFileRecord(BaseModel):
     downloaded_by_grimmlink: bool = False
     provider_reference_count: int = 0
     expected_size: int | None = None
-    cached_at: datetime = Field(default_factory=datetime.utcnow)
+    cached_at: datetime = Field(default_factory=_utc_timestamp)
 
 
 class NormalizedRating(BaseModel):
@@ -212,7 +217,7 @@ class MetadataDedupeRecord(BaseModel):
     official_id: int | None = None
     payload_json: str | None = None
     is_deleted: bool = False
-    synced_at: datetime = Field(default_factory=datetime.utcnow)
+    synced_at: datetime = Field(default_factory=_utc_timestamp)
 
 
 class ReadingSessionRecord(BaseModel):

@@ -1,5 +1,6 @@
 """Behavioral regression checks for NAS metadata planning, durability and access."""
 
+import asyncio
 import copy
 import json
 import time
@@ -46,6 +47,8 @@ from grimmlink_adapter.state.migrations import apply_migrations
         OfficialTransportError("connection refused"),
         OfficialTimeoutError("upstream timed out"),
         OfficialBadResponseError("upstream unavailable", status_code=503),
+        OfficialBadResponseError("rate limited", status_code=429),
+        OfficialBadResponseError("internal error", status_code=500),
     ],
 )
 def test_metadata_worker_recognizes_transient_upstream_failures(error: Exception) -> None:
@@ -73,6 +76,56 @@ async def metadata_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     await apply_migrations()
     yield tmp_path
     set_db_path(previous)
+
+
+@pytest.mark.asyncio
+async def test_parallel_first_use_waits_for_complete_vault_key(metadata_db, monkeypatch):
+    import asyncio
+    import threading
+
+    from cryptography.fernet import Fernet
+
+    started, release = threading.Event(), threading.Event()
+    generate = Fernet.generate_key
+
+    def slow_key():
+        started.set()
+        assert release.wait(timeout=5)
+        return generate()
+
+    monkeypatch.setattr(Fernet, "generate_key", slow_key)
+    first = asyncio.create_task(asyncio.to_thread(metadata_cipher))
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        second = asyncio.create_task(asyncio.to_thread(metadata_cipher))
+        await asyncio.wait([second], timeout=0.15)
+    finally:
+        release.set()
+    writer, reader = await asyncio.gather(first, second)
+    assert reader.decrypt(writer.encrypt(b"test")) == b"test"
+
+
+def test_metadata_pacer_only_waits_for_cpu_pressure(monkeypatch):
+    from types import SimpleNamespace
+
+    from grimmlink_adapter import performance
+
+    clock = SimpleNamespace(wall=0.0, cpu=0.0)
+    monkeypatch.setattr(performance, "time", SimpleNamespace(
+        monotonic=lambda: clock.wall, process_time=lambda: clock.cpu
+    ))
+    monkeypatch.setattr(settings, "METADATA_CPU_TARGET_PERCENT", 50)
+    pacer = performance.MetadataPacer()
+    clock.wall, clock.cpu = 1.0, 0.1
+    assert pacer.delay() == 0
+    clock.wall, clock.cpu = 1.1, 0.2
+    assert pacer.delay() == pytest.approx(0.1)
+    clock.wall, clock.cpu = 2, 1
+    assert pacer.delay() == 0.25
+    monkeypatch.setattr(settings, "METADATA_CPU_TARGET_PERCENT", 100)
+    disabled = performance.MetadataPacer()
+    clock.wall, clock.cpu = 3, 2
+    assert disabled.delay() == 0
 
 
 def test_field_policy_respects_manual_edits_locks_and_missing_values():
@@ -152,7 +205,10 @@ def test_pending_sources_stays_in_library_subfolder(tmp_path: Path, monkeypatch:
 
 @pytest.mark.asyncio
 async def test_manual_scan_ignores_other_nas_folders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from types import SimpleNamespace
+
     from grimmlink_adapter.api import v2
+    from grimmlink_adapter.performance import activity_rates
 
     selected = tmp_path / "Books" / "MANGA_NC"
     unrelated = tmp_path / "@Recycle" / "Books" / "MANGA_NC"
@@ -166,7 +222,9 @@ async def test_manual_scan_ignores_other_nas_folders(tmp_path: Path, monkeypatch
         return {0: {selected}}
 
     monkeypatch.setattr(v2, "_library_metadata_folders", scoped_folders)
-    sources = await v2.list_metadata_sources(library_id=4, creds=None, session=None)
+    session = ("demo", SimpleNamespace(user_id=916))
+    sources = await v2.list_metadata_sources(library_id=4, creds=None, session=session)
+    assert activity_rates(916)["scan"] == .1
     assert [source["sourcePath"] for source in sources] == ["Books/MANGA_NC/Novel [รักนี้ผีจัดให้].opf"]
     assert sources[0]["bookCandidates"] == ["Books/MANGA_NC/Novel [รักนี้ผีจัดให้].pdf"]
 
@@ -457,10 +515,38 @@ async def test_interrupted_write_is_read_back_before_replay(configured_book):
 
 
 @pytest.mark.asyncio
+async def test_discovery_reuses_only_page_roots_and_keeps_compact_keys(configured_book, monkeypatch):
+    import grimmlink_adapter.services.metadata_automation as module
+
+    _, _, _, policy, library, book, _ = configured_book
+    roots = check_storage(policy)
+    known: set[bytes] = set()
+    calls = 0
+    original = module.mapped_root
+
+    def count(*args):
+        nonlocal calls
+        calls += 1
+        return original(*args)
+
+    monkeypatch.setattr(module, "mapped_root", count)
+    page = [dict(book, primaryFile={"filePath": f"/books/{i}.epub"}) for i in range(100)]
+    page.append(dict(book, primaryFile={"filePath": "/books/../outside.epub"}))
+    remember_book_paths(known, page, library, policy, roots)
+    assert calls == 1
+    assert len(known) == 100 and all(isinstance(k, bytes) and len(k) == 16 for k in known)
+    remember_book_paths(known, [book], library, policy, roots)
+    assert calls == 2 and pending_sources(known, roots, policy) == []
+    before = calls
+    assert inspect_sources(book, library, policy, roots)["state"] == "ready"
+    assert calls > before
+
+
+@pytest.mark.asyncio
 async def test_sources_wait_until_book_is_in_library(configured_book):
     worker, client, row, policy, library, book, root = configured_book
     roots = check_storage(policy)
-    known: set[Path] = set()
+    known: set[bytes] = set()
     assert pending_sources(known, roots, policy) == ["Book.epub"]
     remember_book_paths(known, [book], library, policy, roots)
     assert pending_sources(known, roots, policy) == []
@@ -534,6 +620,513 @@ async def test_partial_readback_keeps_unverified_intent(configured_book):
     assert "title" not in item["baseline"]
     assert item["baseline"]["language"] == "th"
     assert set(item["intent"]) == {"title"}
+
+
+@pytest.mark.asyncio
+async def test_preview_preserves_pending_write_and_baseline(configured_book):
+    worker, client, row, policy, library, book, _ = configured_book
+    item = await Store.item(server_key(), 9, 12)
+    item["baseline"] = {"title": "Old title"}
+    item["intent"] = {"title": {"before": "Old title", "after": "Source title"}}
+    book["metadata"]["title"] = "Source title"
+    await Store.save_item(server_key(), 9, 12, 13, item)
+    assert await worker.process(client, "token", row, policy, library, book, "preview") == "preview"
+    saved = await Store.item(server_key(), 9, 12)
+    assert saved["intent"] == item["intent"]
+    assert saved["baseline"] == item["baseline"]
+    client.update_book_metadata.assert_not_awaited()
+
+
+def staged_worker(configured_book, monkeypatch, books):
+    import grimmlink_adapter.services.metadata_automation as module
+
+    worker, client, _, _, library, _, _ = configured_book
+    worker.bearer = AsyncMock(return_value="token")
+    client.__aenter__.return_value = client
+    client.get_library.return_value = library
+
+    async def pages(*_):
+        yield books
+
+    client.iter_library_book_pages.side_effect = pages
+    monkeypatch.setattr(module, "OfficialGrimmoryClient", lambda: client)
+    return worker
+
+
+@pytest.mark.asyncio
+async def test_identity_timeout_resumes_same_book_without_rediscovery(configured_book, monkeypatch):
+    from grimmlink_adapter.services.opf_ingestion import OPFIdentityError
+
+    book = configured_book[5]
+    worker = staged_worker(configured_book, monkeypatch, [book])
+    run_id = await Store.enqueue(server_key(), 9, 1, "check", "manual")
+
+    async def unavailable(*args):
+        raise OPFIdentityError("unverified") from OfficialTimeoutError("timeout")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(OPFIngestionService, "_resolve_identity", unavailable)
+        await worker.run((await Store.query("SELECT * FROM metadata_runs WHERE id=?", (run_id,)))[0])
+    run = (await Store.query("SELECT * FROM metadata_runs WHERE id=?", (run_id,)))[0]
+    result = json.loads(run["result"])
+    assert run["state"] == "queued" and run["available_at"] > time.time()
+    assert result["phase"] == "processing" and result["position"] == 0
+    assert result["reason"] == "grimmory_unavailable"
+    assert not await Store.run_results(run_id)
+    await worker.run(run)
+    assert configured_book[1].iter_library_book_pages.call_count == 1
+    assert (await Store.run_results(run_id))[0]["result"]["state"] == "updated"
+
+
+@pytest.mark.asyncio
+async def test_disabling_auto_during_scheduling_prevents_stale_run(configured_book, monkeypatch):
+    worker, _, _, policy, _, _, _ = configured_book
+    await Store.execute(
+        "INSERT INTO metadata_accounts(server,user_id,encrypted_credentials) VALUES(?,1,'test')",
+        (server_key(),),
+    )
+    enabled = policy.model_copy(update={"autoEnabled": True}).model_dump_json()
+    await Store.execute("UPDATE metadata_libraries SET config=?", (enabled,))
+    query = Store.query
+
+    async def turn_off_after_read(sql, args=()):
+        rows = await query(sql, args)
+        if "FROM metadata_libraries AS library" in sql:
+            assert rows
+            await Store.execute("UPDATE metadata_libraries SET config=?", (policy.model_dump_json(),))
+        return rows
+
+    monkeypatch.setattr(Store, "query", staticmethod(turn_off_after_read))
+    worker.run = AsyncMock()
+    assert not await worker.tick()
+    worker.run.assert_not_awaited()
+    assert not await query("SELECT * FROM metadata_runs")
+    assert (await query("SELECT next_due FROM metadata_libraries"))[0]["next_due"] == 0
+
+
+@pytest.mark.asyncio
+async def test_dashboard_assets_are_local_and_allowlisted(test_client):
+    base = "/api/grimmlink/v2/local/"
+    page = await test_client.get(base + "metadata")
+    assert page.status_code == 200
+    assert "assets/live.js" in page.text and "assets/dashboard.css" in page.text
+    for name, mime in (
+        ("live.js", "text/javascript"), ("dashboard.css", "text/css"),
+        ("anton.woff2", "font/woff2"), ("noto-thai.woff2", "font/woff2"),
+        ("noto-latin.woff2", "font/woff2"),
+    ):
+        response = await test_client.get(base + "assets/" + name)
+        assert response.status_code == 200 and response.content
+        assert response.headers["content-type"].startswith(mime)
+    assert (await test_client.get(base + "assets/metadata.html")).status_code == 404
+    assert (await test_client.get(base + "automation/schedule")).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_dashboard_rates_decay_and_never_cross_accounts(metadata_db, monkeypatch):
+    from types import SimpleNamespace
+
+    from fastapi import Response
+
+    from grimmlink_adapter import performance
+    from grimmlink_adapter.api.automation import schedule
+
+    now = 100
+    monkeypatch.setattr(performance, "time", SimpleNamespace(monotonic=lambda: now))
+    performance.record_activity(907, scans=20)
+    performance.record_activity(907, scans=1, syncs=2)
+    now += 2
+    performance.record_activity(907, writes=3)
+    assert (await schedule(Response(), 907))["rates"] == {"scan": 2.1, "sync": .2, "write": .3}
+    assert not any((await schedule(Response(), 908))["rates"].values())
+    now += 8
+    assert (await schedule(Response(), 907))["rates"] == {"scan": 0, "sync": 0, "write": .3}
+    now += 2
+    assert not any((await schedule(Response(), 907))["rates"].values())
+
+
+@pytest.mark.asyncio
+async def test_dashboard_counts_real_scan_and_verified_write_only_once(configured_book, monkeypatch):
+    from grimmlink_adapter.performance import _activity, activity_rates
+
+    _activity(1).clear()
+    book = configured_book[5]
+    book["metadata"].update(title=None, language=None)
+    worker = staged_worker(configured_book, monkeypatch, [book])
+    for mode in ("backfill_missing", "check"):
+        run_id = await Store.enqueue(server_key(), 9, 1, mode, "manual")
+        await worker.run((await Store.query("SELECT * FROM metadata_runs WHERE id=?", (run_id,)))[0])
+    assert activity_rates(1) == {"scan": .2, "sync": .1, "write": .1}
+    configured_book[1].update_book_metadata.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_dashboard_activity_is_scoped_and_released_on_cancel(metadata_db):
+    from fastapi import Response
+
+    from grimmlink_adapter.api.automation import schedule
+    from grimmlink_adapter.performance import reader_transfer
+
+    await Store.execute("INSERT INTO paired_readers VALUES('test',?,1,'hash','reader',1,1)", (server_key(),))
+    for index, state in enumerate(("pending", "failed", "conflict", "done")):
+        await Store.execute(
+            """INSERT INTO reader_uploads(device,op,kind,target,state,due,created)
+               VALUES('test',?,'progress','book',?,0,0)""", (str(index), state),
+        )
+    with reader_transfer(1):
+        with pytest.raises(asyncio.CancelledError), reader_transfer(1):
+            assert (await schedule(Response(), 1))["reader"] == {"active": 2, "pending": 1, "issues": 2}
+            assert (await schedule(Response(), 2))["reader"] == {"active": 0, "pending": 0, "issues": 0}
+            raise asyncio.CancelledError
+        assert (await schedule(Response(), 1))["reader"]["active"] == 1
+    assert (await schedule(Response(), 1))["reader"]["active"] == 0
+
+
+@pytest.mark.asyncio
+async def test_auto_spaces_five_libraries_and_defers_for_active_reader(configured_book, monkeypatch):
+    from fastapi import Response
+
+    from grimmlink_adapter.api.automation import schedule
+
+    worker, _, _, policy, *_ = configured_book
+    assert policy.intervalSeconds == 900
+    await Store.execute("INSERT INTO metadata_accounts(server,user_id,encrypted_credentials) VALUES(?,1,'test')",
+                        (server_key(),))
+    for library_id in range(10, 15):
+        enabled = policy.model_copy(update={"autoEnabled": True}).model_dump_json()
+        await Store.execute("INSERT INTO metadata_libraries VALUES(?,?,1,'test',?,0,0)",
+                            (server_key(), library_id, enabled))
+    worker.run = AsyncMock()
+    monkeypatch.setattr("grimmlink_adapter.services.metadata_automation.reader_sync_active", lambda: True)
+    assert not await worker.tick()
+    worker.run.assert_not_awaited()
+    rows = await Store.query("SELECT next_due FROM metadata_libraries WHERE next_due>0 ORDER BY next_due")
+    assert len(rows) == 5
+    assert all(b["next_due"] - a["next_due"] == 180 for a, b in zip(rows, rows[1:], strict=False))
+    monkeypatch.setattr("grimmlink_adapter.services.metadata_automation.reader_sync_active", lambda: False)
+    assert await worker.tick()
+    assert worker.run.await_args.args[0]["library_id"] == 10
+    snapshot = (await schedule(Response(), 1))["schedules"]
+    assert len(snapshot) == 6
+    assert [r["libraryId"] for r in snapshot if r["state"] == "queued"] == [10]
+    assert not (await schedule(Response(), 2))["schedules"]
+
+
+@pytest.mark.asyncio
+async def test_auto_staggers_libraries_enabled_in_separate_requests(configured_book):
+    worker, _, _, policy, *_ = configured_book
+    await Store.execute("INSERT INTO metadata_accounts(server,user_id,encrypted_credentials) VALUES(?,1,'test')",
+                        (server_key(),))
+    policy.autoEnabled = True
+    await Store.execute("UPDATE metadata_libraries SET config=?", (policy.model_dump_json(),))
+    await worker.schedule_due(time.time())
+    first = (await Store.query("SELECT created_at FROM metadata_runs"))[0]["created_at"]
+    await Store.execute("INSERT INTO metadata_libraries VALUES(?,10,1,'test',?,0,0)",
+                        (server_key(), policy.model_dump_json()))
+    await worker.schedule_due(first + 1)
+    assert len(await Store.query("SELECT id FROM metadata_runs")) == 1
+    due = (await Store.query("SELECT next_due FROM metadata_libraries WHERE library_id=10"))[0]["next_due"]
+    assert due == first + 60
+    await worker.schedule_due(due)
+    assert len(await Store.query("SELECT id FROM metadata_runs")) == 2
+
+
+@pytest.mark.asyncio
+async def test_auto_waits_for_streaming_download_and_recovers_from_disconnect(configured_book):
+    from grimmlink_adapter.performance import RequestTimingMiddleware, reader_sync_active
+
+    worker = configured_book[0]
+    worker.run = AsyncMock()
+    await Store.enqueue(server_key(), 9, 1, "check", "auto")
+    streaming = asyncio.Event()
+
+    async def app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"chunk", "more_body": True})
+        streaming.set()
+        await asyncio.Event().wait()
+
+    scope = {"type": "http", "method": "GET", "path": "/api/grimmlink/v2/device/download/12"}
+    task = asyncio.create_task(RequestTimingMiddleware(app)(scope, AsyncMock(), AsyncMock()))
+    try:
+        await asyncio.wait_for(streaming.wait(), 2)
+        assert reader_sync_active()
+        assert not await worker.tick()
+        worker.run.assert_not_awaited()
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert not reader_sync_active()
+    assert await worker.tick()
+    worker.run.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_idle_catalog_removal_and_return_trigger_new_check(configured_book, monkeypatch):
+    _, _, _, policy, _, book, root = configured_book
+    (root / "Book.opf").unlink()
+    books = [book]
+    worker = staged_worker(configured_book, monkeypatch, books)
+    policy.autoEnabled = True
+    await Store.execute("UPDATE metadata_libraries SET config=?", (policy.model_dump_json(),))
+
+    async def interval():
+        run_id = await Store.enqueue(server_key(), 9, 1, "check", "auto")
+        await worker.run((await Store.query("SELECT * FROM metadata_runs WHERE id=?", (run_id,)))[0])
+        row = (await Store.query("SELECT * FROM metadata_runs WHERE id=?", (run_id,)))[0]
+        assert row["state"] == "completed", row["result"]
+        return json.loads(row["result"])["interval"]
+
+    assert await interval() == 900
+    assert await interval() == 1800
+    books.clear()
+    assert await interval() == 900
+    assert await interval() == 1800
+    books.append(book)
+    assert await interval() == 900
+
+
+@pytest.mark.asyncio
+async def test_auto_bulk_hits_preserve_history_and_read_only_changed_source(configured_book, monkeypatch):
+    import grimmlink_adapter.services.metadata_automation as module
+
+    _, _, _, policy, _, book, root = configured_book
+    book["metadata"].update(title="Source title", language="th")
+    books = [book]
+    for number in (2, 3, 4):
+        name = f"Other{number}.epub"
+        (root / name).write_bytes(b"book")
+        books.append(dict(book, id=number, primaryFile={"filePath": f"/books/{name}", "fileName": name, "id": number}))
+    worker = staged_worker(configured_book, monkeypatch, books)
+    policy.autoEnabled = True
+    await Store.execute("UPDATE metadata_libraries SET config=?", (policy.model_dump_json(),))
+
+    async def cycle():
+        run_id = await Store.enqueue(server_key(), 9, 1, "check", "auto")
+        await worker.run((await Store.query("SELECT * FROM metadata_runs WHERE id=?", (run_id,)))[0])
+        run = (await Store.query("SELECT * FROM metadata_runs WHERE id=?", (run_id,)))[0]
+        assert run["state"] == "completed", run["result"]
+        assert len(await Store.run_results(run_id)) == len(books)
+        result = json.loads(run["result"])
+        assert result["position"] == result["checked"] == len(books)
+        return result
+
+    first = await cycle()
+    write = AsyncMock(wraps=Store.record_run_batch)
+    monkeypatch.setattr(Store, "record_run_batch", write)
+    second = await cycle()
+    assert second["unchanged"] == 4 and second["interval"] == 1800
+    assert second["counts"] == first["counts"]
+    assert second["missingMetadata"] == first["missingMetadata"]
+    write.assert_awaited_once()
+    source = root / "Other3.metadata.json"
+    source.write_text('{"generatedBy":"grimmlink-adapter"}')
+    calls = []
+    parse = module.read_source
+
+    def count(path):
+        calls.append(path)
+        return parse(path)
+
+    monkeypatch.setattr(module, "read_source", count)
+    changed = await cycle()
+    assert changed["unchanged"] == 3 and changed["interval"] == 900
+    assert calls == [source]
+
+
+@pytest.mark.asyncio
+async def test_idle_auto_uses_stamps_and_resets_on_sidecar_change(configured_book, monkeypatch):
+    import grimmlink_adapter.services.metadata_automation as module
+
+    _, client, _, policy, _, book, root = configured_book
+    worker = staged_worker(configured_book, monkeypatch, [book])
+    policy.autoEnabled = True
+    await Store.execute("UPDATE metadata_libraries SET config=?", (policy.model_dump_json(),))
+    book["metadata"].update(title="Source title", language="th")
+
+    async def cycle():
+        run_id = await Store.enqueue(server_key(), 9, 1, "check", "auto")
+        await worker.run((await Store.query("SELECT * FROM metadata_runs WHERE id=?", (run_id,)))[0])
+        run = (await Store.query("SELECT * FROM metadata_runs WHERE id=?", (run_id,)))[0]
+        assert run["state"] == "completed", run["result"]
+        result = json.loads(run["result"])
+        due = (await Store.query("SELECT next_due FROM metadata_libraries"))[0]["next_due"]
+        assert abs(due - run["updated_at"] - result["interval"]) < 1
+        return result
+
+    assert (await cycle())["interval"] == 900
+    parse = module.read_source
+    calls = []
+
+    def count(path):
+        calls.append(path)
+        return parse(path)
+
+    monkeypatch.setattr(module, "read_source", count)
+    for expected in (1800, 3600, 3600):
+        result = await cycle()
+        assert result["interval"] == expected and result["unchanged"] == 1
+    assert not calls
+    (root / "Book.opf").unlink()
+    assert (await cycle())["interval"] == 900
+    (root / "Book.metadata.json").write_text('{"generatedBy":"grimmlink-adapter"}')
+    assert (await cycle())["interval"] == 900
+    assert calls == [root / "Book.metadata.json"]
+    client.update_book_metadata.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_auto_revalidates_stale_stamps_and_outstanding_writes(configured_book, monkeypatch):
+    import grimmlink_adapter.services.metadata_automation as module
+
+    worker, client, row, policy, library, book, root = configured_book
+    book["metadata"].update(title="Source title", language="th")
+    roots = check_storage(policy)
+    async def check():
+        return await worker.process(client, "token", row, policy, library, book, "check", roots=roots, scan={})
+
+    assert await check() == "in_sync"
+    calls = []
+    parse = module.read_source
+    def count(path):
+        calls.append(path)
+        return parse(path)
+    monkeypatch.setattr(module, "read_source", count)
+    for reason in ("expired", "intent", "policy"):
+        item = await Store.item(server_key(), 9, 12)
+        if reason == "expired":
+            item["observation"]["scan_at"] -= 86401
+        elif reason == "intent":
+            item["intent"] = {"title": {"before": "Old title", "after": "Source title"}}
+        else:
+            policy.fields = ["title"]
+        await Store.save_item(server_key(), 9, 12, 13, item)
+        await check()
+        assert calls == [root / "Book.opf"]
+        calls.clear()
+        assert not (await Store.item(server_key(), 9, 12))["intent"]
+    client.update_book_metadata.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_auto_tick_deduplicates_and_preserves_manual_priority(configured_book):
+    worker, _, _, policy, _, _, _ = configured_book
+    await Store.execute(
+        "INSERT INTO metadata_accounts(server,user_id,encrypted_credentials) VALUES(?,1,'test')",
+        (server_key(),),
+    )
+    enabled = policy.model_copy(update={"autoEnabled": True}).model_dump_json()
+    await Store.execute("UPDATE metadata_libraries SET config=?", (enabled,))
+    manual = await Store.enqueue(server_key(), 9, 1, "check", "manual")
+    worker.run = AsyncMock()
+    assert await worker.tick()
+    rows = await Store.query("SELECT id,requested_by FROM metadata_runs")
+    assert rows == [{"id": manual, "requested_by": "manual"}]
+    due = (await Store.query("SELECT next_due FROM metadata_libraries"))[0]["next_due"]
+    assert due > time.time() + policy.intervalSeconds - 5
+    await Store.execute("UPDATE metadata_runs SET state='completed'")
+    assert not await worker.tick()
+    await Store.execute("UPDATE metadata_libraries SET next_due=0")
+    assert await worker.tick()
+    assert worker.run.await_args.args[0]["requested_by"] == "auto"
+
+
+@pytest.mark.asyncio
+async def test_auto_claim_rolls_back_if_enqueue_fails(configured_book, monkeypatch):
+    worker, _, _, policy, _, _, _ = configured_book
+    await Store.execute(
+        "INSERT INTO metadata_accounts(server,user_id,encrypted_credentials) VALUES(?,1,'test')",
+        (server_key(),),
+    )
+    enabled = policy.model_copy(update={"autoEnabled": True}).model_dump_json()
+    await Store.execute("UPDATE metadata_libraries SET config=?", (enabled,))
+    with monkeypatch.context() as patch:
+        patch.setattr(Store, "_enqueue_locked", AsyncMock(side_effect=RuntimeError("interrupted")))
+        with pytest.raises(RuntimeError, match="interrupted"):
+            await worker.tick()
+    assert (await Store.query("SELECT next_due FROM metadata_libraries"))[0]["next_due"] == 0
+    worker.run = AsyncMock()
+    assert await worker.tick()
+    assert len(await Store.query("SELECT id FROM metadata_runs")) == 1
+
+
+@pytest.mark.asyncio
+async def test_disable_auto_cancels_only_matching_automatic_work(configured_book, monkeypatch):
+    from grimmlink_adapter.api.automation import save_policy
+
+    _, _, _, policy, library, _, _ = configured_book
+    monkeypatch.setattr(OfficialGrimmoryClient, "get_library", AsyncMock(return_value=library))
+    auto = await Store.enqueue(server_key(), 9, 1, "check", "auto")
+    manual = await Store.enqueue(server_key(), 9, 1, "preview", "manual")
+    other = await Store.enqueue(server_key(), 9, 2, "check", "auto")
+    await save_policy(9, policy, 1, ClientCredentials(bearer_token="token"))
+    states = {r["id"]: r["state"] for r in await Store.query("SELECT id,state FROM metadata_runs")}
+    assert states == {auto: "cancelled", manual: "queued", other: "queued"}
+
+
+@pytest.mark.asyncio
+async def test_restart_retains_stop_request_and_other_servers(metadata_db, monkeypatch):
+    monkeypatch.setattr(settings, "METADATA_WORKER_ENABLED", False)
+    stopped = await Store.enqueue(server_key(), 9, 1, "check", "manual")
+    other = await Store.enqueue("https://other.test", 9, 1, "check", "manual")
+    await Store.execute("UPDATE metadata_runs SET state='running',cancel_requested=1")
+    await Store.add_book_page(stopped, 0, [{"id": 12}])
+    await Store.add_book_page(other, 0, [{"id": 13}])
+    worker = MetadataAutomation()
+    await worker.start()
+    states = {r["id"]: r["state"] for r in await Store.query("SELECT id,state FROM metadata_runs")}
+    assert states == {stopped: "cancelled", other: "running"}
+    assert not await Store.book_batch(stopped, 0, 1)
+    assert await Store.book_batch(other, 0, 1) == [{"id": 13}]
+
+
+@pytest.mark.asyncio
+async def test_auto_batch_yields_to_reader_queue_and_resumes(configured_book, monkeypatch):
+    worker = staged_worker(configured_book, monkeypatch, [{"id": i} for i in range(1, 10)])
+    worker.process = AsyncMock(return_value="in_sync")
+    await Store.execute("INSERT INTO paired_readers VALUES('test',?,1,'hash','reader',1,1)", (server_key(),))
+    await Store.execute("""INSERT INTO reader_uploads(device,op,kind,target,due,created)
+                         VALUES('test','op','progress','book',0,0)""")
+    run_id = await Store.enqueue(server_key(), 9, 1, "check", "auto")
+    await worker.run((await Store.query("SELECT * FROM metadata_runs WHERE id=?", (run_id,)))[0])
+    run = (await Store.query("SELECT * FROM metadata_runs WHERE id=?", (run_id,)))[0]
+    assert run["state"] == "queued" and json.loads(run["result"])["position"] == 5
+    await Store.execute("UPDATE reader_uploads SET state='done'")
+    await worker.run(run)
+    assert [call.args[5]["id"] for call in worker.process.await_args_list] == list(range(1, 10))
+    assert configured_book[1].iter_library_book_pages.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("requester", ["manual", "auto"])
+async def test_batch_deadline_yields_only_after_committed_book(configured_book, monkeypatch, requester):
+    from types import SimpleNamespace
+
+    import grimmlink_adapter.services.metadata_automation as module
+
+    worker = staged_worker(configured_book, monkeypatch, [{"id": 1}, {"id": 2}])
+    clock = SimpleNamespace(time=time.time, monotonic=lambda: 0.0)
+    monkeypatch.setattr(module, "time", clock)
+    monkeypatch.setattr(settings, "METADATA_BATCH_SECONDS", 2.0)
+
+    async def slow_book(*args, **kwargs):
+        clock.monotonic = lambda: 3.0
+        return "in_sync"
+
+    async def slow_cache_miss(*args):
+        clock.monotonic = lambda: 3.0
+        return 0
+
+    worker.unchanged_prefix = AsyncMock(side_effect=slow_cache_miss)
+    worker.process = AsyncMock(side_effect=slow_book)
+    run_id = await Store.enqueue(server_key(), 9, 1, "check", requester)
+    await worker.run((await Store.query("SELECT * FROM metadata_runs WHERE id=?", (run_id,)))[0])
+    run = (await Store.query("SELECT * FROM metadata_runs WHERE id=?", (run_id,)))[0]
+    assert run["state"] == "queued" and json.loads(run["result"])["position"] == 1
+    assert [r["book_id"] for r in await Store.run_results(run_id)] == [1]
+    await worker.run(run)
+    assert [r["book_id"] for r in await Store.run_results(run_id)] == [1, 2]
 
 
 @pytest.mark.asyncio

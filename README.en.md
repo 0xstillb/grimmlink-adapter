@@ -4,6 +4,12 @@
 
 ## ✨ What it does
 
+### Sync changes under development
+
+Progress and metadata operations reuse a verified identity within one request. Book API updates skip a second status lookup for books already marked `READING`. First-position updates still check the current status before changing it and confirm the result afterward.
+
+Paired readers pull metadata with their existing device credentials. Supply `bookId` or `bookHash` and use `bookFileId` to scope the cursor. HTTP 202 means an upload is queued. Check the receipt for delivery. See the [release checklist](docs/RELEASE_CHECKLIST.md).
+
 ### Adapter 1.0.0 and Plugin 4.0.0
 
 Upgrade the Adapter first. Back up the SQLite database, encryption key and KOReader settings before upgrading. Keep your previous plugin folder outside KOReader's plugins directory. Extract the new ZIP into plugins and restart KOReader. The previous KOSync login remains available. Paired mode in 4.0 needs Adapter 1.0 and KOReader with ffi/sha2 and a system random source.
@@ -203,6 +209,23 @@ Use the IP address reachable from that reader: `localhost` for the same computer
 
 The worker can process new books automatically when Auto is enabled. Existing books may need a one-time backfill. The Pi Compose example uses API-only metadata writes and never writes into the read-only NAS mount. Metadata source selection can use OPF with JSON sidecar fallback when the chosen Library policy allows it. Cover changes may remain pending when Grimmory has no safe supported upload route.
 
+### Dashboard
+
+Open `/api/grimmlink/v2/local/metadata` and select **Overview** to see the libraries available to your account. Select a library name to open its settings and history, its interval to edit the schedule, or **Sync Now** to fill missing metadata fields for that library. Start shelf downloads and reading position sync on the reader.
+
+Press **SYNC** on the full-screen visual to choose a configured library and confirm a missing-field sync. **Libraries** jumps directly to the list. Select the activity label to open details. Progress measures books checked in the current run.
+
+The three rates are per-second averages over the last 10 seconds for the signed-in account. **SCAN** counts checked books and discovered metadata sources and expands the shape. **SYNC** counts synced books, shelf inventory checks, completed reader transfers and sync operations and deforms the surface. **WRITE** counts successful metadata updates and brightens the particles. Combined activity controls the glow. One book can contribute to all three counters. The Adapter retains only short-lived counters in memory. Live transfer status is sampled, so very short jobs can finish between updates.
+
+Switch between liquid chrome, particle vortex and wireframe, or enable **Reduce motion** in visual settings. Rendering runs in the browser and pauses offscreen or in a background tab. No audio or microphone access is used. The Adapter serves the fonts locally.
+
+### Automatic library scans
+
+- Auto is opt-in per library. The default interval for a new policy is 15 minutes. Existing saved intervals stay in effect. Choose 30 or 60 minutes for a library that rarely changes.
+- The worker staggers simultaneous deadlines. For example, five libraries set to 15 minutes initially start about three minutes apart. Manual requests take priority. Reader transfers defer automatic batches, and the worker saves a book already in progress before yielding.
+- Each pass still lists the Grimmory catalog and checks NAS paths, file attributes and sidecar names. Unchanged books with a resolved result skip source parsing and detail lookups. A changed file or policy, unresolved write, or expired check (24 hours) requires rechecking. Several consecutive unchanged results can share one database commit.
+- After the first scan, consecutive unchanged passes double the interval from 15 to 30 and then 60 minutes. A detected change returns that library to its configured interval. An explicitly longer interval stays in effect. New files are detected on the next pass.
+
 ### Important environment variables
 
 | Variable | Purpose | Example |
@@ -213,11 +236,26 @@ The worker can process new books automatically when Auto is enabled. Existing bo
 | `GRIMMORY_DB_HOST`, `USER`, `PASSWORD` | Dedicated SELECT-only MariaDB lookup credentials | Set privately in `.env` |
 | `SQLITE_DB_PATH` | Adapter cache/outbox database | `data/grimmlink_adapter.db` locally; persistent volume on Pi |
 | `METADATA_IMPORT_ROOTS` | Folders visible to the Metadata UI | `[]` locally; Pi Compose uses `[/imports]` |
+| `METADATA_BATCH_SIZE` | Books per batch (1–50). Auto processes at most 5 when reader uploads are due. | `20` |
+| `METADATA_BATCH_SECONDS` | Time budget per processing batch (0.25–60 seconds). The worker finishes and saves the current book before yielding. | `5` |
+| `METADATA_CPU_TARGET_PERCENT` | Soft CPU target relative to one core. Metadata work yields between pages and books. Set 100 to disable pacing (10–100). | `50` |
 | `METADATA_INGESTION_MODE` | Metadata write path | `api_only` keeps writes in Grimmory's API |
 | `METADATA_FALLBACK` | Optional output-sidecar behavior | `none` disables output-sidecar fallback |
 | `MDNS_ENABLED` | Advertise `grimmlink.local` on the local network | `true` |
 
 See [`.env.example`](.env.example) for advanced timeout, TLS, and metadata settings. Changes to `.env` require restarting the Adapter process/container.
+
+### Paired reader recovery
+
+With `readerRecoveryV1`, manual sync retries failed receipts after the cause has been fixed. HTTP 202 still means queued. Poll for the final receipt before clearing the local change. Device endpoints under `/api/grimmlink/v2` require that reader's own bearer grant.
+
+| Request | Effect |
+| --- | --- |
+| `GET /device/uploads/issues?after=0` | Up to 50 failed or conflicting receipts. Pass the last sequence as the next cursor. |
+| `POST /device/receipts/{receipt}/retry` | Requeue the encrypted original if no newer upload exists for the same device, target and kind. A pending receipt is unchanged. |
+| `POST /device/receipts/{receipt}/resolve` | Acknowledge only a reviewed position conflict. This does not change Grimmory. |
+
+The worker retains unresolved operations. Hourly maintenance removes completed and resolved receipts after 30 days in small batches. The newest receipt is kept if needed to prevent replay of an older failed change. SQLite uses a passive WAL checkpoint.
 
 ## 🔄 Update and backup
 

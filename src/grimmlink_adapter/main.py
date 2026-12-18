@@ -14,9 +14,10 @@ from grimmlink_adapter.config import settings
 from grimmlink_adapter.official.client import OfficialGrimmoryClient
 from grimmlink_adapter.official.runtime import start_runtime, stop_runtime
 from grimmlink_adapter.performance import RequestTimingMiddleware
-from grimmlink_adapter.security.masking import mask_secret, setup_secure_logging
+from grimmlink_adapter.security.masking import setup_secure_logging
 from grimmlink_adapter.services.mdns import MDNSAdvertiser
 from grimmlink_adapter.services.metadata_automation import metadata_automation
+from grimmlink_adapter.services.prose_converter import prose_converter
 from grimmlink_adapter.services.reader_worker import workers
 from grimmlink_adapter.state.linked_accounts import LinkedAccountStore
 from grimmlink_adapter.state.migrations import apply_migrations
@@ -49,8 +50,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     try:
         await start_runtime()
         await metadata_automation.start()
-        async with workers():
-            yield
+        try:
+            async with workers():
+                yield
+        finally:
+            await prose_converter.aclose()
     finally:
         try:
             await metadata_automation.stop()
@@ -82,16 +86,15 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
-    # Safe global exception handler redacting secrets from error messages
     application.add_middleware(RequestTimingMiddleware)
 
     @application.exception_handler(Exception)
     async def generic_exception_handler(request: Request, exc: Exception) -> JSONResponse:
-        sanitized_msg = mask_secret(str(exc))
-        logger.error("Unhandled exception processing %s %s: %s", request.method, request.url.path, sanitized_msg)
+        route = getattr(request.scope.get("route"), "path", "unmatched")
+        logger.error("Unhandled exception processing %s %s: %s", request.method, route, type(exc).__name__)
         return JSONResponse(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            content={"detail": "Internal server error occurred.", "error": sanitized_msg},
+            content={"detail": "Internal server error occurred.", "error": "internal_error"},
         )
 
     # Healthcheck

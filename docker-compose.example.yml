@@ -34,6 +34,9 @@ services:
       - MDNS_IPV4=${LAN_BIND_IP}
       - METADATA_IMPORT_ROOTS=${METADATA_IMPORT_ROOTS:-["/imports"]}
       - METADATA_WORKER_ENABLED=true
+      - METADATA_BATCH_SIZE=${METADATA_BATCH_SIZE:-20}
+      - METADATA_BATCH_SECONDS=${METADATA_BATCH_SECONDS:-5}
+      - METADATA_CPU_TARGET_PERCENT=${METADATA_CPU_TARGET_PERCENT:-50}
       - METADATA_KEY_FILE=/app/data/grimmlink_adapter.metadata.key
     volumes:
       - adapter_data:/app/data

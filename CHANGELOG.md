@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.1.0
+
+- Redesign the bilingual Dashboard around account-scoped library and reader activity, with three browser-rendered views, reduced motion, local fonts, light and dark themes, per-library schedules and missing-field sync.
+- Switch visual modes automatically based on metadata activity, with a manual override and smoother transitions.
+- Default new library policies to 15 minutes, stagger automatic scans, defer batches during reader transfers and extend quiet intervals up to an hour. Reuse unchanged file checks for up to 24 hours and batch their history writes.
+- Reuse verified identities inside progress and metadata requests. Skip a second book lookup for an active READING position. Keep first-position checks and write confirmation.
+- Redact pairing credentials, reader proofs and sensitive request paths in logs. Return a stable internal_error for unexpected failures without copying exception text into responses.
+- Add the [joint Adapter and KOReader release checklist](docs/RELEASE_CHECKLIST.md).
+- Add paired reader recovery for failed receipts and reviewed progress conflicts. Keep unresolved changes encrypted. Prune completed history in small batches and checkpoint SQLite without waiting for readers.
+- Limit metadata work per batch, yield to foreground sync and release idle conversion resources. Preserve queue order across temporary failures and concurrent submissions.
+- Preserve annotation colors, notes and edited bookmarks on Grimmory. Use its 10-point rating scale.
+
 ## 1.0.2
 
 - Verify the primary file ID and type with Grimmory when a database hash mapping lacks a format, including existing cached mappings.

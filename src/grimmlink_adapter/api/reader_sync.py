@@ -11,10 +11,10 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, R
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from grimmlink_adapter.api.readers import Reader, connect, private
+from grimmlink_adapter.api.readers import Reader, connect, private, upload_receipt
 from grimmlink_adapter.api.v2 import get_content, get_primary_content
+from grimmlink_adapter.performance import reader_transfer, record_activity
 from grimmlink_adapter.security.auth_extractor import ClientCredentials, require_v2_credentials
-from grimmlink_adapter.security.metadata_vault import metadata_cipher
 from grimmlink_adapter.state.database import get_connection
 from grimmlink_adapter.state.devices import server
 from grimmlink_adapter.state.metadata_automation import MetadataAutomationStore as Store
@@ -71,31 +71,34 @@ async def inventory(
         await db.execute("BEGIN IMMEDIATE")
         await db.execute("DELETE FROM reader_inventory WHERE device=?", (device["id"],))
         rows = await db.execute_fetchall(
-            "SELECT kind,shelf,revision,book_count,saved FROM reader_cache WHERE server=? AND owner=?",
+            """SELECT kind,shelf,revision,book_count,saved,payload IS NOT NULL AS populated
+               FROM reader_cache WHERE server=? AND owner=?""",
             (server(), device["owner"]),
         )
         index = {(r["kind"], r["shelf"]): r for r in rows}
+        await db.executemany(
+            "INSERT INTO reader_inventory VALUES(?,?,?,?,?)",
+            [(device["id"], s.kind, s.shelf, s.revision, now) for s in shelves],
+        )
+        await db.executemany(
+            """UPDATE reader_cache SET requested=? WHERE server=? AND owner=?
+               AND kind=? AND shelf=? AND requested<=?""",
+            [(now, server(), device["owner"], s.kind, s.shelf, now - 60) for s in shelves],
+        )
         for shelf in shelves:
             row = index.get((shelf.kind, shelf.shelf))
-            await db.execute(
-                "INSERT INTO reader_inventory VALUES(?,?,?,?,?)",
-                (device["id"], shelf.kind, shelf.shelf, shelf.revision, now),
-            )
             if row:
-                await db.execute(
-                    """UPDATE reader_cache SET requested=? WHERE server=? AND owner=?
-                    AND kind=? AND shelf=?""",
-                    (now, server(), device["owner"], shelf.kind, shelf.shelf),
-                )
                 oldest = min(oldest, row["saved"])
             if (
                 not row
+                or not row["populated"]
                 or not 0 <= now - row["saved"] <= 180
                 or row["revision"] != shelf.revision
                 or row["book_count"] != shelf.count
             ):
                 changes.append(f"{shelf.kind}/{shelf.shelf}")
         await db.commit()
+    record_activity(device["owner"], syncs=len(shelves))
     return {"unchanged": not changes, "changed": changes, "cachedAt": oldest}
 
 
@@ -103,22 +106,13 @@ async def inventory(
 async def get_receipt(receipt: str, response: Response, device: Reader) -> dict[str, Any]:
     if device["blocked_reason"]:
         raise HTTPException(503, "Reconnect background account.")
-    rows = await Store.query(
-        "SELECT state,error,result FROM reader_uploads WHERE device=? AND op=?",
-        (device["id"], receipt),
-    )
-    if not rows:
+    result = await upload_receipt(device["id"], receipt, response)
+    if result is None:
         raise HTTPException(404, "Receipt expired or unknown.")
-    row = rows[0]
-    if row["state"] == "pending":
-        response.status_code = 202
-        return {"status": "queued", "receipt": receipt}
-    if row["state"] == "failed":
-        raise HTTPException(row["error"] or 422, "Upload needs review.")
-    return dict(json.loads(metadata_cipher().decrypt(row["result"])))
+    return result
 
 
-async def framed(source: StreamingResponse, offset: int) -> AsyncIterator[bytes]:
+async def framed(source: StreamingResponse, offset: int, owner: int | None = None) -> AsyncIterator[bytes]:
     """Hash the entire verified source. Only send bytes missing on the reader."""
     digest = hashlib.sha256()
     total = 0
@@ -135,6 +129,7 @@ async def framed(source: StreamingResponse, offset: int) -> AsyncIterator[bytes]
             if skip < len(chunk):
                 yield chunk[skip:]
         if total and not remaining and (length is None or total == int(length)):
+            record_activity(owner, syncs=1)
             yield b"GL4:" + digest.hexdigest().encode()
     finally:
         close = getattr(stream, "aclose", None)
@@ -158,8 +153,13 @@ async def download(
     else:
         assert hash
         stream = await get_content(book_id, hash, creds)
+    async def transfer() -> AsyncIterator[bytes]:
+        with reader_transfer(device["owner"]):
+            async for chunk in framed(stream, offset, device["owner"]):
+                yield chunk
+
     return StreamingResponse(
-        framed(stream, offset),
+        transfer(),
         media_type="application/x-grimmlink-book",
         headers={"Cache-Control": "no-store", "X-GrimmLink-Offset": str(offset)},
     )

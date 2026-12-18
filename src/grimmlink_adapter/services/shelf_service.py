@@ -356,19 +356,20 @@ class ShelfService:
                 del self._snapshots[key]
 
     async def _get_all_magic_books(self, shelf_id: int, bearer: str) -> list[dict[str, Any]]:
-        first = await self._scan_magic_books(shelf_id, bearer)
+        # Keep only IDs from the verification pass while loading the final data.
+        first = self._magic_membership(await self._scan_magic_books(shelf_id, bearer))
         second = await self._scan_magic_books(shelf_id, bearer)
-        if self._magic_membership(first) != self._magic_membership(second):
+        if first != self._magic_membership(second):
             raise OfficialBadResponseError("Magic shelf membership changed during verification")
         return second
 
     @staticmethod
     def _magic_membership(books: list[dict[str, Any]]) -> dict[int, int | None]:
         try:
-            summaries = [OfficialAppBookSummaryDTO.model_validate(book) for book in books]
+            summaries = (OfficialAppBookSummaryDTO.model_validate(book) for book in books)
+            return {book.id: book.primaryFileId for book in summaries}
         except Exception as exc:
             raise OfficialBadResponseError("Magic shelf contains a malformed book") from exc
-        return {book.id: book.primaryFileId for book in summaries}
 
     async def _scan_magic_books(self, shelf_id: int, bearer: str) -> list[dict[str, Any]]:
         page = 0

@@ -1,5 +1,6 @@
 """Local SQLite cache managers for book hashes, tokens, and multi-shelf ownership."""
 
+import json
 import logging
 from datetime import UTC, datetime
 from typing import Any
@@ -710,7 +711,7 @@ class MetadataSyncStore:
                     owner_key, book_id, item_type, dedupe_key, content_hash, device,
                     device_id, source_scale, source_value, official_value, official_id,
                     payload_json, is_deleted, synced_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(owner_key, book_id, item_type, dedupe_key) DO UPDATE SET
                     content_hash = excluded.content_hash,
                     device = excluded.device,
@@ -721,7 +722,7 @@ class MetadataSyncStore:
                     official_id = excluded.official_id,
                     payload_json = excluded.payload_json,
                     is_deleted = excluded.is_deleted,
-                    synced_at = CURRENT_TIMESTAMP
+                    synced_at = excluded.synced_at
                 """,
                 (
                     record.owner_key,
@@ -737,6 +738,41 @@ class MetadataSyncStore:
                     record.official_id,
                     record.payload_json,
                     1 if record.is_deleted else 0,
+                    datetime.now(UTC).isoformat(),
+                ),
+            )
+            await conn.commit()
+
+    @staticmethod
+    async def deletion_candidates(
+        owner_key: str, book_id: int, official_ids: set[int], item_type: str | None,
+    ) -> list[MetadataDedupeRecord]:
+        """Read only missing mappings and replayable deletions, without note payloads."""
+        sql = """
+            SELECT owner_key,book_id,item_type,dedupe_key,content_hash,official_id,is_deleted,synced_at
+            FROM metadata_applied_history
+            WHERE owner_key=? AND book_id=? AND item_type IN ('bookmark','annotation')
+              AND (? IS NULL OR item_type=?)
+              AND (is_deleted=1 OR (official_id IS NOT NULL
+                   AND official_id NOT IN (SELECT value FROM json_each(?))))
+        """
+        params = (owner_key, book_id, item_type, item_type, json.dumps(list(official_ids)))
+        async with get_connection() as conn, conn.execute(sql, params) as cursor:
+            return [MetadataDedupeRecord(**dict(row)) async for row in cursor]
+
+    @staticmethod
+    async def confirm_remote_deletions(records: list[MetadataDedupeRecord], acknowledged_at: str) -> None:
+        """Never delete a mapping that another sync replaced while this pull was in flight."""
+        if not records:
+            return
+        async with get_connection() as conn:
+            await conn.executemany(
+                """UPDATE metadata_applied_history SET is_deleted=1, synced_at=?
+                   WHERE owner_key=? AND book_id=? AND item_type=? AND dedupe_key=?
+                     AND official_id=? AND content_hash=? AND is_deleted=0""",
+                (
+                    (acknowledged_at, r.owner_key, r.book_id, r.item_type, r.dedupe_key,
+                     r.official_id, r.content_hash) for r in records
                 ),
             )
             await conn.commit()
