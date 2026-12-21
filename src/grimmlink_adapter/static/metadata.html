@@ -652,7 +652,30 @@
     invalid_storage_marker: t("ตำแหน่งไฟล์ marker ไม่ถูกต้อง ตรวจการตั้งค่า NAS ของ Library", "Invalid marker file path."),
     invalid_library_folder: t("ตำแหน่งโฟลเดอร์ Library ไม่ถูกต้อง เลือกโฟลเดอร์ใน NAS ใหม่", "Invalid library folder."),
     file_path_escape: t("ตำแหน่งไฟล์หนังสืออยู่นอกโฟลเดอร์ที่ตั้งค่า ตรวจการจับคู่โฟลเดอร์ NAS", "The book is outside the selected folder."),
-    cover_path_escape: t("ตำแหน่งไฟล์ปกอยู่นอกโฟลเดอร์ที่ตั้งค่า ตรวจข้อมูลปกใน Metadata", "The cover is outside the selected folder."),
+    cover_path_escape: t("ผลตรวจเดิมแยกสาเหตุไม่ได้ ให้ตรวจว่าไฟล์ปกมีอยู่จริงในโฟลเดอร์หนังสือ ชื่อและตัวพิมพ์ตรงกับ href ใน OPF หรือ cover.path ใน JSON แล้วสแกนใหม่", "Older scan. Check that the cover exists under the book folder and matches the OPF href or JSON cover.path including case, then rescan."),
+    cover_outside_book_folder: t("ปกอยู่นอกโฟลเดอร์หนังสือ วางรูปไว้ในโฟลเดอร์เดียวกับหนังสือ แล้วแก้ href ใน OPF หรือ cover.path ใน JSON ให้ตรงกับชื่อไฟล์", "Place the cover beside the book and update the OPF href or JSON cover.path to match."),
+    cover_file_missing: t("ไม่พบรูปปกที่ OPF ระบุ ตรวจ href ของรายการปกใน manifest แล้วแก้ชื่อ นามสกุล และตัวพิมพ์ให้ตรงกับไฟล์จริง หรือเพิ่มรูปที่ขาดแล้วสแกนใหม่", "Missing OPF cover. Match the manifest cover href to the actual filename, extension and case, or restore the image and rescan."),
+    cover_not_a_file: t("ตำแหน่งปกไม่ได้ชี้ไปที่ไฟล์รูป แก้ href ของปกใน OPF ให้ระบุชื่อไฟล์พร้อมนามสกุล", "Set the OPF cover href to an image file including its extension."),
+    cover_access_denied: t("เข้าถึงปกไม่ได้ ให้สิทธิ์ Adapter อ่านรูปปกและเข้าถึงโฟลเดอร์ที่เก็บรูป", "Grant the Adapter access to the cover file and its folder."),
+    source_path_escape: t("ไฟล์ Metadata หรือปกชี้ออกนอกโฟลเดอร์ ตรวจลิงก์และแก้เส้นทางให้ชี้ไปยังไฟล์ในโฟลเดอร์หนังสือ", "Check symlinks and references. Keep metadata and covers under the book folder."),
+    metadata_source_too_large: t("ไฟล์ Metadata ใหญ่เกินกำหนด ลดขนาด OPF หรือ JSON ให้ต่ำกว่า LOCAL_METADATA_MAX_SOURCE_BYTES แล้วสแกนใหม่", "Reduce OPF or JSON size below LOCAL_METADATA_MAX_SOURCE_BYTES and rescan."),
+    source_changed_during_read: t("ไฟล์ Metadata เปลี่ยนขณะอ่าน รอให้คัดลอกหรือซิงก์ไฟล์เสร็จแล้วสแกนใหม่", "Metadata changed during reading. Wait for file sync to finish and rescan."),
+    JSONDecodeError: t("อ่าน JSON ไม่ได้ ตรวจเครื่องหมายคำพูด จุลภาค และวงเล็บใน .metadata.json แล้วสแกนใหม่", "Check quotes, commas and brackets in .metadata.json and rescan."),
+    UnicodeDecodeError: t("ถอดรหัสข้อความไม่ได้ ตรวจการเข้ารหัสไฟล์ Metadata แล้วบันทึกเป็น UTF-8", "Check the metadata encoding and save as UTF-8."),
+    ValidationError: t("ข้อมูลไม่ผ่านการตรวจรูปแบบ ตรวจชนิดข้อมูลของแต่ละช่องใน Metadata และการตั้งค่า Library แล้วลองใหม่", "Check metadata field types and library settings, then retry."),
+    ValueError: t("พบค่าที่ประมวลผลไม่ได้ ตรวจรูปแบบและขนาด OPF หรือ JSON แล้วสแกนใหม่เพื่อดูรหัสล่าสุด", "Check OPF or JSON format and size, then rescan for the latest code."),
+    OSError: t("ระบบไฟล์ขัดข้อง ผลเดิมไม่มีรหัสย่อย ตรวจการเชื่อมต่อและสิทธิ์อ่าน NAS แล้วสแกนใหม่เพื่อดูรหัสล่าสุด", "File operation failed without a detailed code. Check NAS access and rescan."),
+    os_ENAMETOOLONG: t("ชื่อไฟล์หรือพาธยาวเกินกำหนด ย่อชื่อหนังสือและไฟล์ประกอบให้ตรงกัน แล้วแก้ชื่อปกใน OPF และ JSON ก่อนสแกนใหม่", "Shorten the book and companion filenames together. Update cover references and rescan."),
+    os_EIO: t("อ่านข้อมูลจากอุปกรณ์จัดเก็บไม่สำเร็จ ตรวจดิสก์และการเชื่อมต่อ NAS แล้วลองเปิดไฟล์จากเครื่องที่รัน Adapter", "Check disk and NAS connectivity and try opening the file from the Adapter host."),
+    os_ESTALE: t("การเชื่อมต่อไฟล์บน NAS หมดอายุ ตรวจจุดเมานต์และเชื่อมต่อใหม่ก่อนสแกน", "Stale NAS file handle. Reconnect the mount and rescan."),
+    os_ENOSPC: t("พื้นที่จัดเก็บเต็ม ตรวจพื้นที่ว่างและโควตาของ Adapter และ NAS", "Check available disk space and storage quotas."),
+    os_EROFS: t("เขียนไฟล์ไม่ได้ ตรวจว่าโฟลเดอร์ข้อมูลของ Adapter อนุญาตให้เขียน", "Check that the Adapter data directory is writable."),
+    os_EINVAL: t("ระบบไฟล์ไม่รับคำขอ ตรวจชื่อไฟล์ อักขระพิเศษ และพาธที่แชร์จาก NAS", "Check filenames, special characters and NAS paths."),
+    grimmory_http_400: t("Grimmory ปฏิเสธคำขอ ตรวจรูปแบบข้อมูลรายช่องและเวอร์ชัน API แล้วลองใหม่", "Check metadata formats and API compatibility, then retry."),
+    grimmory_http_404: t("Grimmory ไม่พบรายการหรือ API ตรวจว่าหนังสือยังอยู่ใน Library และสแกน Library ใหม่", "Check that the book and API still exist and rescan the library."),
+    grimmory_http_409: t("ข้อมูลขัดแย้งกับ Grimmory โหลดข้อมูลหนังสือล่าสุดแล้วตรวจใหม่", "Reload the latest book data and retry."),
+    grimmory_http_413: t("คำขอใหญ่เกินกำหนด ลดขนาดข้อมูล Metadata หรือตรวจขีดจำกัดของ proxy", "Reduce metadata size or check the proxy request limit."),
+    grimmory_http_422: t("Grimmory ไม่รับค่าที่ส่ง ตรวจชนิดและรูปแบบข้อมูลรายช่องก่อนลองใหม่", "Check metadata field types and formats before retrying."),
     library_snapshot_changed: t("รายการหนังสือเปลี่ยนระหว่างตรวจ กรุณาเริ่มตรวจใหม่", "The catalog changed. Run another scan."),
     link_grimmory_account_with_refresh_token_first: t("กรุณาเชื่อมบัญชีงานเบื้องหลังกับ Grimmory อีกครั้ง", "Link a Grimmory account to run background jobs."),
     grimmory_refresh_token_required_for_background_sync: t("บัญชีงานเบื้องหลังต้องเชื่อมต่อใหม่เพื่อรับสิทธิ์ทำงานต่อเนื่อง", "Reconnect the Grimmory account."),
@@ -673,7 +696,27 @@
     account_identity_mismatch: t("บัญชี Grimmory ไม่ตรงกับบัญชีงานเบื้องหลัง กรุณาเชื่อมบัญชีใหม่", "The Grimmory account does not match the linked account."),
     OfficialBadResponseError: t("Grimmory ตอบกลับผิดพลาด ตรวจสถานะและ log ของ Grimmory แล้วลองใหม่", "Grimmory returned an error. Check its logs.")
   });
-  const issueMessage = (reason, state) => reasonLabels[reason] || (state === "needs_review" ? t("ข้อมูลต้องตรวจสอบ เปิดรายละเอียดรายหนังสือเพื่อดูและเลือกค่าที่ต้องการ", "Open the book details to review conflicts.") : state === "partial" ? t("ดำเนินการได้บางส่วน เปิดรายละเอียดรายหนังสือเพื่อตรวจสอบ", "Partially completed. Review the book details.") : t("ตรวจรายละเอียดรายหนังสือและ log ของ Adapter แล้วลองใหม่", "Review the book and Adapter logs, then retry."));
+  const issueTitle = result => {
+    if (result.reason === "cover_file_missing") return t("ไม่พบไฟล์ปก", "Cover file missing");
+    if (result.reason?.startsWith("cover_")) return t("ตรวจไฟล์ปก", "Check cover file");
+    if (result.reason === "source_path_escape") return t("ไฟล์อยู่นอกโฟลเดอร์", "File outside folder");
+    if (result.reason?.startsWith("grimmory_http_")) return "Grimmory HTTP " + result.reason.slice(-3);
+    return stateLabels[result.state] || result.state;
+  };
+  const issueMessage = (reason, state) => {
+    const code = typeof reason === "string" && /^[A-Za-z0-9_]{1,100}$/.test(reason) ? reason : "";
+    const known = Object.hasOwn(reasonLabels, code) ? reasonLabels[code] : code.startsWith("os_")
+      ? t("ตรวจการเชื่อมต่อ NAS และลองเปิดไฟล์จากเครื่อง Adapter หากยังไม่ได้ให้ตรวจ log ตามรหัสระบบไฟล์นี้", "Check NAS access from the Adapter host and look up this filesystem code in the logs.")
+      : "";
+    const guidance = known || (state === "needs_review"
+      ? t("เปิดรายละเอียดรายหนังสือเพื่อตรวจค่าที่ขัดแย้งและเลือกค่าที่ต้องการ", "Open the book details to review conflicts.")
+      : state === "partial"
+      ? t("บันทึกได้บางส่วน เปิดรายละเอียดเพื่อตรวจช่องที่ข้ามหรือยังไม่ยืนยัน", "Review skipped or unverified fields in book details.")
+      : t("สแกนใหม่ หากยังเกิดซ้ำ ให้ค้นหาใน log ของ Adapter ตามเวลาที่สแกนและแจ้งชื่อหนังสือพร้อมรหัสถ้ามี", "Rescan. If it recurs, check Adapter logs at the scan time and report the book title and any available code."));
+    return code ? guidance + " · " + code : ["blocked", "failed"].includes(state)
+      ? t("ผลตรวจนี้ไม่ได้บันทึกสาเหตุ ", "No reason was recorded. ") + guidance
+      : guidance;
+  };
   const automationErrorMessage = error => reasonLabels[error?.message] || error?.message || t("เกิดข้อผิดพลาด กรุณาลองใหม่", "Something went wrong. Try again.");
   const currentLibrary = () => autoData?.libraries.find(library => String(library.id) === $("automationLibrary").value);
   const browseFolder = async (rootIndex, folder, parent) => {
@@ -845,7 +888,7 @@
               if (!offset) body.replaceChildren();
               for (const item of page.items) {
                 const result = item.result;
-                body.append(node("strong", `${result.title || t("หนังสือ #", "Book #") + item.book_id} · ${stateLabels[result.state] || result.state}`), node("p", issueMessage(result.reason, result.state), "feedback"));
+                body.append(node("strong", `${result.title || t("หนังสือ #", "Book #") + item.book_id} · ${issueTitle(result)}`), node("p", issueMessage(result.reason, result.state), "feedback"));
               }
               if (offset + page.items.length < page.total) {
                 const more = node("button", t("แสดงเล่มถัดไป", "Show more"));
@@ -885,7 +928,7 @@
         issueBox.append(node("h3", t("ปัญหาล่าสุดของ Library", "Latest library issues")), node("p", t("สถานะล่าสุดของแต่ละเล่ม อาจมาจากคนละรอบตรวจ · แสดงปัญหาสูงสุด 10 เล่ม", "The most recent result for each book may come from a different run."), "helper"));
         for (const item of issues.slice(0, 10)) {
           const result = item.result;
-          issueBox.append(node("strong", `${result.title || t("หนังสือ #", "Book #") + item.book_id} · ${stateLabels[result.state] || result.state}`), node("p", issueMessage(result.reason, result.state), "feedback"));
+          issueBox.append(node("strong", `${result.title || t("หนังสือ #", "Book #") + item.book_id} · ${issueTitle(result)}`), node("p", issueMessage(result.reason, result.state), "feedback"));
         }
         if (issues.length > 10) issueBox.append(node("p", `${t("ยังมีปัญหาอีกอย่างน้อย ","At least ")}${issues.length - 10}${t(" เล่ม ดูผลรายหนังสือด้านล่าง"," more books have issues. See results below.")}`, "helper"));
         area.append(issueBox);
@@ -897,7 +940,8 @@
         details.dataset.activityKey = String(item.book_id);
         details.dataset.bookDetail = "";
         const body = node("div");
-        details.append(node("summary", `${title || t("หนังสือ #", "Book #") + item.book_id} · ${stateLabels[state] || state}${t(" · ปก: "," · Cover — ")}${cover === "pending" ? t("รอนำเข้า", "Pending") : t("ไม่มี", "None")}`), body);
+        const coverLabel = cover === "pending" ? t("รอนำเข้า", "Pending") : cover === "none" ? t("ไม่มี", "None") : t("ยังไม่ทราบ", "Unknown");
+        details.append(node("summary", `${title || t("หนังสือ #", "Book #") + item.book_id} · ${issueTitle(item.result)}${t(" · ปก: "," · Cover — ")}${coverLabel}`), body);
         let loaded = false, loading = false;
         details.ontoggle = async () => {
           if (!details.open) return;
