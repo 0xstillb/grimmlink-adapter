@@ -1519,3 +1519,70 @@ async def test_run_results_and_retry_enforce_owner_and_terminal_history(configur
         assert (await test_client.post(base + "/retry")).status_code == 404
     finally:
         overrides.clear()
+
+
+@pytest.mark.parametrize(("href", "reason"), [
+    ("missing.jpg", "cover_file_missing"),
+    (".", "cover_not_a_file"),
+    ("../outside.jpg", "source_path_escape"),
+])
+def test_opf_cover_diagnostics(tmp_path: Path, href: str, reason: str):
+    (tmp_path / "Book.pdf").write_bytes(b"pdf")
+    (tmp_path / "Book.opf").write_text(
+        '<package><metadata><title>Book</title></metadata>'
+        f'<manifest><item properties="cover-image" href="{href}"/></manifest></package>',
+        encoding="utf-8",
+    )
+    policy = LibraryPolicy(mappings=[{"libraryPathId": 1, "rootIndex": 0, "localSubpath": ".", "marker": ".nas"}])
+    book = {"id": 7, "libraryPath": {"id": 1}, "primaryFile": {"id": 8, "filePath": "/books/Book.pdf", "fileName": "Book.pdf"}}
+    library = {"paths": [{"id": 1, "path": "/books"}]}
+    if reason == "source_path_escape":
+        assert inspect_sources(book, library, policy, roots={0: tmp_path})["reason"] == reason
+    else:
+        with pytest.raises(MetadataBlocked, match=reason):
+            inspect_sources(book, library, policy, roots={0: tmp_path})
+
+
+def test_metadata_failure_codes_exclude_private_details():
+    from grimmlink_adapter.official.exceptions import OfficialBadResponseError
+    from grimmlink_adapter.services.metadata_automation import metadata_failure_reason
+
+    assert metadata_failure_reason(ValueError("metadata_source_too_large")) == "metadata_source_too_large"
+    assert metadata_failure_reason(ValueError("/private/path")) == "ValueError"
+    assert metadata_failure_reason(OfficialBadResponseError("private", status_code=422)) == "grimmory_http_422"
+
+
+def test_long_optional_sidecars_and_stale_generic_cover(tmp_path: Path, monkeypatch):
+    import errno
+
+    (tmp_path / "Book.pdf").write_bytes(b"pdf")
+    (tmp_path / "Book.opf").write_text(
+        '<package><metadata><title>Book</title></metadata>'
+        '<manifest><item properties="cover-image" href="cover.jpg"/></manifest></package>',
+        encoding="utf-8",
+    )
+    cover = tmp_path / "Book.cover.jpg"
+    cover.write_bytes(b"image")
+    original = Path.exists
+
+    def limited(path):
+        if path.name.endswith(".metadata.json"):
+            raise OSError(errno.ENAMETOOLONG, "name too long")
+        return original(path)
+
+    monkeypatch.setattr(Path, "exists", limited)
+    policy = LibraryPolicy(mappings=[{"libraryPathId": 1, "rootIndex": 0, "localSubpath": ".", "marker": ".nas"}])
+    book = {"id": 7, "libraryPath": {"id": 1}, "primaryFile": {"id": 8, "filePath": "/books/Book.pdf", "fileName": "Book.pdf"}}
+    selected = inspect_sources(book, {"paths": [{"id": 1, "path": "/books"}]}, policy, roots={0: tmp_path})
+    assert selected["cover_path"] == str(cover)
+    assert selected["state"] == "ready"
+
+
+def test_flat_series_sidecar(tmp_path: Path):
+    from grimmlink_adapter.services.metadata_planner import read_source
+
+    path = tmp_path / "Book.metadata.json"
+    path.write_text('{"metadata":{"title":"Book","seriesName":"Set","seriesNumber":2}}')
+    document, _ = read_source(path)
+    assert document.metadata.series.name == "Set"
+    assert document.metadata.series.number == 2

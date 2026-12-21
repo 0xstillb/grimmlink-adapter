@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import json
 import logging
 import os
+import stat as file_mode
 import time
 from collections.abc import Iterable
 from contextlib import suppress
@@ -27,7 +29,7 @@ from grimmlink_adapter.official.exceptions import (
     OfficialTimeoutError,
     OfficialTransportError,
 )
-from grimmlink_adapter.opf.parser import OPFError, file_fingerprint
+from grimmlink_adapter.opf.parser import OPFError, UnsafePathError, file_fingerprint
 from grimmlink_adapter.opf.sidecar import InvalidMetadataSidecarError
 from grimmlink_adapter.performance import MetadataPacer, reader_sync_active, record_activity
 from grimmlink_adapter.security.account_locks import credential_refresh_lock
@@ -87,6 +89,8 @@ def metadata_failure_reason(exc: Exception) -> str:
         return "book_file_not_found"
     if isinstance(exc, PermissionError):
         return "book_file_access_denied"
+    if isinstance(exc, OSError) and exc.errno is not None:
+        return "os_" + errno.errorcode.get(exc.errno, str(exc.errno))
     if isinstance(exc, OPFIdentityError):
         message = str(exc)
         if message == "Read-only exact hash lookup is unavailable":
@@ -96,6 +100,12 @@ def metadata_failure_reason(exc: Exception) -> str:
         if message == "Cannot resolve OPF target: ambiguous":
             return "book_hash_ambiguous"
         return "book_identity_unverified"
+    if isinstance(exc, ValueError) and str(exc) in {
+        "metadata_source_too_large", "source_changed_during_read", "source_path_escape",
+    }:
+        return str(exc)
+    if isinstance(exc, OfficialBadResponseError) and exc.status_code in {400, 404, 409, 413, 422}:
+        return f"grimmory_http_{exc.status_code}"
     return type(exc).__name__
 
 
@@ -243,7 +253,7 @@ def inspect_sources(
     if roots is None:
         roots = check_storage(policy)
     found: list[dict[str, Any]] = []
-    invalid_source = False
+    invalid_source = None
     for file in [book.get("primaryFile"), *(book.get("alternativeFormats") or [])]:
         if not isinstance(file, dict) or file.get("folderBased"):
             continue
@@ -267,10 +277,13 @@ def inspect_sources(
             for source in group:
                 try:
                     parsed = read_source(source)
+                except UnsafePathError:
+                    invalid_source = "source_path_escape"
+                    continue
                 except (OPFError, InvalidMetadataSidecarError):
                     # A malformed preferred source should not block the
                     # configured fallback format.
-                    invalid_source = True
+                    invalid_source = invalid_source or "metadata_source_invalid"
                     continue
                 if parsed is None:
                     continue
@@ -278,10 +291,23 @@ def inspect_sources(
                 payload = document.metadata.official_payload(book["id"])["metadata"]
                 payload.pop("bookId", None)
                 cover = document.cover_path
-                if cover and (not cover.is_file() or not cover.resolve().is_relative_to(path.parent)):
-                    raise MetadataBlocked("cover_path_escape")
-                # The worker never uploads covers, so checking their path and stat suffices.
-                cover_stamp = [str(cover), file_stamp(cover.stat())] if cover else None
+                cover_stamp = None
+                if cover and cover == path.parent / "cover.jpg" and not cover.exists():
+                    fallback = path.with_suffix(".cover.jpg")
+                    if fallback.is_file() and not fallback.is_symlink():
+                        cover = fallback
+                if cover:
+                    if not cover.resolve().is_relative_to(path.parent):
+                        raise MetadataBlocked("cover_outside_book_folder")
+                    try:
+                        cover_stat = cover.stat()
+                    except FileNotFoundError as exc:
+                        raise MetadataBlocked("cover_file_missing") from exc
+                    except PermissionError as exc:
+                        raise MetadataBlocked("cover_access_denied") from exc
+                    if not file_mode.S_ISREG(cover_stat.st_mode):
+                        raise MetadataBlocked("cover_not_a_file")
+                    cover_stamp = [str(cover), file_stamp(cover_stat)]
                 found.append({"file_id": file["id"], "book_path": str(path), "source_path": str(source),
                               "source": payload, "cover": bool(cover), "cover_path": str(cover) if cover else None,
                               "signature": [file["id"], str(path), str(source), revision, stat, cover_stamp]})
@@ -289,10 +315,17 @@ def inspect_sources(
                 break
     if not found:
         if invalid_source:
-            return {"state": "needs_review", "reason": "metadata_source_invalid"}
+            return {"state": "needs_review", "reason": invalid_source}
         return {"state": "no_source"}
     first = found[0]
-    if any(item["source"] != first["source"] for item in found[1:]):
+    def comparable(item: dict[str, Any]) -> dict[str, Any]:
+        # OPF text extraction collapses whitespace. Keep the original payload for writes.
+        fields: dict[str, Any] = dict(item["source"])
+        if isinstance(fields.get("description"), str):
+            fields["description"] = " ".join(fields["description"].split())
+        return fields
+
+    if len(found) > 1 and any(comparable(item) != comparable(first) for item in found[1:]):
         return {"state": "needs_review", "reason": "multiple_metadata_sources"}
     first["state"] = "ready"
     first["revision"] = hashlib.sha256(json.dumps(first["signature"], ensure_ascii=False).encode()).hexdigest()
@@ -813,7 +846,7 @@ class MetadataAutomation:
                 delay = _upstream_retry_delay(run["attempts"])
                 await self.retry_run(run["id"], result, delay, rediscover=result["phase"] != "processing")
             else:
-                result["reason"] = str(exc) if isinstance(exc, MetadataBlocked) else type(exc).__name__
+                result["reason"] = metadata_failure_reason(exc)
                 await self.progress(run["id"], result, "blocked" if isinstance(exc, MetadataBlocked) else "failed")
         finally:
             latest = await Store.query("SELECT followup,cancel_requested,state FROM metadata_runs WHERE id=?", (run["id"],))

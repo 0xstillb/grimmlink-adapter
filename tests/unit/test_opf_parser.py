@@ -121,3 +121,16 @@ def test_grimmory_fingerprint_matches_java_partial_md5_offsets(tmp_path: Path) -
         expected.update(content[offset:offset + 1024])
 
     assert grimmory_file_fingerprint(path) == expected.hexdigest()
+
+
+def test_thai_episode_index_preserves_title(tmp_path: Path):
+    path = tmp_path / "Book.opf"
+    path.write_text(
+        '<package><metadata><title>Book ตอนที่ 1</title>'
+        '<meta name="calibre:series" content="Book"/>'
+        '<meta name="calibre:series_index" content="ตอนที่ 1"/>'
+        '</metadata></package>', encoding="utf-8",
+    )
+    metadata = parse_opf(path, tmp_path).metadata
+    assert metadata.title == "Book ตอนที่ 1"
+    assert metadata.series and metadata.series.number == 1

@@ -1,5 +1,6 @@
 """Shared OPF/sidecar source discovery and conservative field planning."""
 
+import errno
 import hashlib
 import json
 import os
@@ -53,8 +54,14 @@ def source_candidates(book: Path) -> list[Path]:
             files.append(generic)
     found: list[Path] = []
     for file in files:
-        if not file.exists():
-            continue
+        try:
+            if not file.exists():
+                continue
+        except OSError as exc:
+            # A generated sidecar name can exceed the mount limit even when the OPF fits.
+            if exc.errno == errno.ENAMETOOLONG and file.name.lower().endswith(".metadata.json"):
+                continue
+            raise
         if file.is_symlink() or file.resolve().parent != book.parent.resolve():
             raise ValueError("source_path_escape")
         if file not in found:

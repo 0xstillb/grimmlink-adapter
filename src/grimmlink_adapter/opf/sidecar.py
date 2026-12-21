@@ -38,7 +38,14 @@ def parse_metadata_sidecar(
     if not isinstance(payload, dict) or not isinstance(payload.get("metadata"), dict):
         raise InvalidMetadataSidecarError("Metadata sidecar must contain a metadata object")
     try:
-        metadata = CanonicalMetadata.model_validate(payload["metadata"])
+        fields = dict(payload["metadata"])
+        if "seriesName" in fields and "series" not in fields:
+            fields["series"] = {
+                key: fields.pop(alias)
+                for key, alias in (("name", "seriesName"), ("number", "seriesNumber"), ("total", "seriesTotal"))
+                if alias in fields
+            }
+        metadata = CanonicalMetadata.model_validate(fields)
     except Exception as exc:
         raise InvalidMetadataSidecarError("Metadata sidecar contains unsupported metadata") from exc
 

@@ -100,6 +100,10 @@ def parse_opf(opf_path: Path, root: Path | None = None, *, data: bytes | None = 
     if not series_name and collection:
         series_name = collection
     series_number = _meta_named(metadata_element, {"calibre:series_index", "group-position"})
+    if series_number:
+        episode = re.fullmatch(r"ตอนที่\s*([0-9]+(?:\.[0-9]+)?)", series_number.strip())
+        if episode:
+            series_number = episode.group(1)
     series_total = _meta_named(metadata_element, {"calibre:series_total"})
     series = (
         SeriesMetadata(name=series_name, number=cast(Any, series_number), total=cast(Any, series_total))

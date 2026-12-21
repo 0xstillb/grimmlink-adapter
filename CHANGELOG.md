@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.2
+
+- Explain per-book metadata errors and show safe filesystem error codes and practical recovery guidance.
+- Distinguish missing covers from paths outside the library and handle common OPF cover and Thai series formats.
+- Accept flat series fields in metadata sidecars and handle oversized optional sidecar filenames.
+- Compare description whitespace consistently when reviewing metadata sources.
+
 ## 1.1.1
 
 - Reorganize Readers and Settings, move account confirmation into the management action, and use the sole linked account automatically for pairing and revocation.
