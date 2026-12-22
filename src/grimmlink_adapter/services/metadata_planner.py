@@ -72,6 +72,10 @@ def source_candidates(book: Path) -> list[Path]:
 def equivalent(field: str, left: Any, right: Any) -> bool:
     if field == "categories" and isinstance(left, list) and isinstance(right, list):
         return set(left) == set(right)
+    if field == "authors" and isinstance(left, list) and isinstance(right, list):
+        def normalized(values: list[Any]) -> list[Any]:
+            return [value.strip().casefold() if isinstance(value, str) else value for value in values]
+        return normalized(left) == normalized(right)
     return bool(left == right)
 
 

@@ -235,7 +235,11 @@ def _find_cover(document: ET.Element, metadata: ET.Element, opf_path: Path) -> P
             href = element.attrib.get("href")
             if href:
                 return _contained((opf_path.parent / href).resolve(), opf_path.parent)
-    for name in ("cover.jpg", "cover.jpeg", "cover.png"):
+    names = (
+        f"{opf_path.stem}.cover.jpg", f"{opf_path.stem}.cover.jpeg", f"{opf_path.stem}.cover.png",
+        "cover.jpg", "cover.jpeg", "cover.png",
+    )
+    for name in names:
         candidate = opf_path.parent / name
         if candidate.exists():
             return _contained(candidate, opf_path.parent)
